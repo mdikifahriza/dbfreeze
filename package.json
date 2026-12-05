@@ -1,7 +1,7 @@
 {
   "name": "dbfreeze",
-  "version": "0.5.1",
-  "description": "Snapshot database (Postgres/MySQL) ke NDJSON dan restore transaksional. ORM-agnostik, ada AGENTS.md untuk AI agent. | ORM-agnostic DB snapshot: export to NDJSON, seed back safely.",
+  "version": "0.7.0",
+  "description": "ORM-agnostic DB snapshot (Postgres/MySQL): export to NDJSON, seed back safely in a single transaction.",
   "keywords": [
     "database",
     "snapshot",
@@ -48,7 +48,6 @@
   "files": [
     "dist",
     "examples",
-    "AGENTS.md",
     "README.md",
     "LICENSE"
   ],

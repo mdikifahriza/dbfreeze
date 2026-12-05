@@ -1,20 +1,5 @@
 import type { Row } from './types'
 
-/**
- * Lossless, ORM-neutral value encoding for the NDJSON snapshot.
- *
- * Plain JSON values (string, finite number, boolean, null, Json columns) are written as-is.
- * Everything JSON cannot represent faithfully is written as a single-key tagged object:
- *
- *   Date    -> {"$date":"2026-01-01T00:00:00.000Z"}
- *   BigInt  -> {"$bigint":"9007199254740993"}
- *   Decimal -> {"$decimal":"12.50"}          (string: never goes through a float)
- *   Bytes   -> {"$bytes":"<base64>"}
- *   a Json column value that itself contains a "$..." key -> {"$json": <value>}  (escape)
- *
- * A text column that merely looks like a date stays a plain string — nothing is guessed on read.
- */
-
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== 'object') return false
   const proto = Object.getPrototypeOf(v)
@@ -40,13 +25,13 @@ export function encodeValue(v: unknown): unknown {
     case 'boolean':
       return v
     case 'number':
-      if (!Number.isFinite(v)) throw new Error(`Nilai number tidak didukung: ${v}`)
+      if (!Number.isFinite(v)) throw new Error(`Unsupported number value: ${v}`)
       return v
     case 'bigint':
       return { $bigint: v.toString() }
     case 'object': {
       if (v instanceof Date) {
-        if (Number.isNaN(v.getTime())) throw new Error('Tanggal tidak valid (mis. 0000-00-00 dari MySQL)')
+        if (Number.isNaN(v.getTime())) throw new Error('Invalid date (e.g. 0000-00-00 from MySQL)')
         return { $date: v.toISOString() }
       }
       if (v instanceof Uint8Array) return { $bytes: Buffer.from(v).toString('base64') }
@@ -55,7 +40,7 @@ export function encodeValue(v: unknown): unknown {
       return v
     }
     default:
-      throw new Error(`Tipe nilai tidak didukung: ${typeof v}`)
+      throw new Error(`Unsupported value type: ${typeof v}`)
   }
 }
 
@@ -93,7 +78,6 @@ export function decodeRow(row: Row): Row {
   return out
 }
 
-/** Coarse, ORM-neutral type label of a raw (pre-encoding) value, used in the manifest. */
 export function typeOfValue(v: unknown): string {
   if (v === null || v === undefined) return 'null'
   switch (typeof v) {
@@ -123,10 +107,8 @@ function compareId(a: unknown, b: unknown): number {
 }
 
 export interface SerializedTable {
-  /** NDJSON text: one JSON object per line, sorted by `id` (or by line when there is no `id`). */
   content: string
   rows: number
-  /** column -> sorted unique type labels seen in this table */
   columns: Record<string, string[]>
 }
 
@@ -158,8 +140,13 @@ export function serializeRows(rows: Row[]): SerializedTable {
   }
 }
 
-export function parseNdjson(text: string, label: string): Row[] {
-  const rows: Row[] = []
+export interface ParsedLine {
+  row: Row
+  line: number
+}
+
+export function parseNdjsonLines(text: string, label: string): ParsedLine[] {
+  const out: ParsedLine[] = []
   const lines = text.split('\n')
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim()
@@ -168,10 +155,14 @@ export function parseNdjson(text: string, label: string): Row[] {
     try {
       parsed = JSON.parse(line)
     } catch (err) {
-      throw new Error(`${label}: baris ${i + 1} bukan JSON valid (${(err as Error).message})`)
+      throw new Error(`${label}: line ${i + 1} is not valid JSON (${(err as Error).message}). Each line must contain one complete JSON object (no pretty-printing).`)
     }
-    if (!isPlainObject(parsed)) throw new Error(`${label}: baris ${i + 1} bukan object`)
-    rows.push(decodeRow(parsed))
+    if (!isPlainObject(parsed)) throw new Error(`${label}: line ${i + 1} is not an object`)
+    out.push({ row: decodeRow(parsed), line: i + 1 })
   }
-  return rows
+  return out
+}
+
+export function parseNdjson(text: string, label: string): Row[] {
+  return parseNdjsonLines(text, label).map((p) => p.row)
 }

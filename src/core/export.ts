@@ -5,30 +5,21 @@ import type { Row, SnapshotAdapter, TableConfig } from '../types'
 import { encodeRow, serializeRows } from '../codec'
 import { assertSafeFileName, hashFile, sha256, writeIfChanged } from '../utils'
 import { MANIFEST_FILE, SCHEMA_DOC_FILE, SCHEMA_FILE, readManifest, type Manifest } from './manifest'
-import { makeRedactor, unredactedSensitive, validateRedact, type RedactConfig } from './redact'
 import { resolveTables } from './resolve'
+import { RowsetHasher } from './rowset'
+import { ensureGitattributes } from './gitattributes'
 import { buildSchemaJson, buildSchemaMarkdown } from './schema-doc'
 import type { DeferredColumns } from '../types'
 
 export interface ExportOptions {
   adapter: SnapshotAdapter
-  /** Omit to derive every table from the database (needs an introspecting adapter such as createSqlAdapter). */
   tables?: TableConfig[]
   dataDir: string
-  /** Table names to leave out when `tables` is derived from the database. */
   exclude?: string[]
-  /** Partial export: only these tables (by `file` name). Other tables keep their existing files and manifest entries. */
   only?: string[]
-  /** Column masking. Off unless set. */
-  redact?: RedactConfig
-  /** Secret mixed into masking hashes. */
-  redactSalt?: string
-  /** Rows per batch when streaming (default 5000). Streaming needs an adapter with `findBatches` and a table with a primary key. */
   batchSize?: number
-  /** Write SCHEMA.md next to `_schema.json` (default true; only when the schema is known). */
   writeSchemaDoc?: boolean
   deferredColumns?: DeferredColumns
-  /** Called for logging; defaults to console.log. Pass a no-op to stay silent. */
   log?: (msg: string) => void
 }
 
@@ -42,13 +33,14 @@ interface Written {
   sha: string
   changed: boolean
   columns: Record<string, string[]>
+  dbState: string | null
 }
 
-/**
- * Stream batches to `<file>.ndjson.tmp-…`, hash while writing, and only replace the real file when
- * the content differs. Memory use stays at one batch. Row order = the order the batches arrive (PK order).
- */
-async function writeStreaming(target: string, batches: AsyncIterable<Row[]>, redactor: ((r: Row) => Row) | null): Promise<{ rows: number; sha: string; changed: boolean }> {
+async function writeStreaming(
+  target: string,
+  batches: AsyncIterable<Row[]>,
+  hasher: RowsetHasher,
+): Promise<{ rows: number; sha: string; changed: boolean }> {
   fs.mkdirSync(path.dirname(target), { recursive: true })
   const tmp = `${target}.tmp-${process.pid}`
   const fd = fs.openSync(tmp, 'w')
@@ -58,7 +50,8 @@ async function writeStreaming(target: string, batches: AsyncIterable<Row[]>, red
     for await (const batch of batches) {
       let chunk = ''
       for (const raw of batch) {
-        chunk += JSON.stringify(encodeRow(redactor ? redactor(raw) : raw)) + '\n'
+        hasher.add(raw)
+        chunk += JSON.stringify(encodeRow(raw)) + '\n'
         rows++
       }
       if (chunk) {
@@ -83,14 +76,8 @@ async function writeStreaming(target: string, batches: AsyncIterable<Row[]>, red
   return { rows, sha, changed: true }
 }
 
-/**
- * Dump every configured table to `<dataDir>/<file>.ndjson` (one row per line) and write
- * `<dataDir>/manifest.json` (row counts, sha256, column types). With an introspecting adapter it also
- * writes `_schema.json` + `SCHEMA.md`. Files are only rewritten when their content changed, so this is
- * diff-friendly in git. Rows are sorted by id (full load) or by primary key (streaming).
- */
 export async function exportSnapshot(options: ExportOptions): Promise<ExportResult> {
-  const { adapter, dataDir, only, redact, redactSalt = '', batchSize = 5000, writeSchemaDoc = true, log = console.log } = options
+  const { adapter, dataDir, only, batchSize = 5000, writeSchemaDoc = true, log = console.log } = options
 
   const resolved = await resolveTables({ adapter, tables: options.tables, deferredColumns: options.deferredColumns, exclude: options.exclude, log })
   const allTables = resolved.tables
@@ -98,35 +85,35 @@ export async function exportSnapshot(options: ExportOptions): Promise<ExportResu
   const seen = new Set<string>()
   for (const { file } of allTables) {
     assertSafeFileName(file)
-    if (seen.has(file)) throw new Error(`Nama file tabel ganda di config: "${file}"`)
+    if (seen.has(file)) throw new Error(`Duplicate table file name in config: "${file}"`)
     seen.add(file)
   }
 
   let tables = allTables
   if (only?.length) {
     const unknown = only.filter((f) => !seen.has(f))
-    if (unknown.length) throw new Error(`Export parsial: tabel tidak dikenal: ${unknown.join(', ')}`)
+    if (unknown.length) throw new Error(`Partial export: unknown tables: ${unknown.join(', ')}`)
     tables = allTables.filter((t) => only.includes(t.file))
   }
 
-  validateRedact(redact, resolved.schema, new Map(allTables.map((t) => [t.file, t.key])))
-
   if (resolved.schema) {
-    const risky = unredactedSensitive(
-      tables.flatMap((t) => (resolved.schema!.tables[t.key]?.columns ?? []).map((c) => ({ table: t.file, column: c.name }))),
-      redact,
+    const sensitive = tables.flatMap((t) =>
+      (resolved.schema!.tables[t.key]?.columns ?? [])
+        .filter((c) => /password|passwd|secret|token|apikey|api_key|email|phone/i.test(c.name))
+        .map((c) => `${t.file}.${c.name}`),
     )
-    if (risky.length) {
-      log(`⚠️  ${risky.length} kolom terlihat sensitif dan ditulis apa adanya ke snapshot: ${risky.join(', ')}`)
-      log('   Atur `redact` di config kalau snapshot ini akan di-commit atau dibagikan.\n')
+    if (sensitive.length) {
+      log(`⚠️  ${sensitive.length} columns look sensitive and are written to the snapshot as-is: ${sensitive.join(', ')}`)
+      log('   Do not commit this snapshot to a shared repository.\n')
     }
   }
 
   fs.mkdirSync(dataDir, { recursive: true })
+  if (ensureGitattributes(dataDir)) log('  ✓ .gitattributes (keeps LF line endings so checksums stay stable)')
 
   const previous = only?.length ? readManifest(dataDir) : null
   if (only?.length && !previous) {
-    throw new Error('Export parsial butuh snapshot penuh sebelumnya (manifest.json tidak ada). Jalankan export tanpa --tables dulu.')
+    throw new Error('Partial export needs a previous full snapshot (manifest.json is missing). Run export without --tables first.')
   }
   const manifest: Manifest = {
     version: 2,
@@ -141,21 +128,20 @@ export async function exportSnapshot(options: ExportOptions): Promise<ExportResu
   const work = async (reader: SnapshotAdapter) => {
     for (const { key, file } of tables) {
       const schemaTable = resolved.schema?.tables[key]
-      const redactor = makeRedactor(file, redact, redactSalt)
       const target = path.join(dataDir, `${file}.ndjson`)
+      const hasher = new RowsetHasher()
 
       let written: Written
       if (reader.findBatches && schemaTable?.primaryKey.length) {
-        const w = await writeStreaming(target, reader.findBatches(key, batchSize), redactor)
-        written = { ...w, columns: {} }
+        const w = await writeStreaming(target, reader.findBatches(key, batchSize), hasher)
+        written = { ...w, columns: {}, dbState: hasher.digest() }
       } else {
-        let rows = await reader.findMany(key)
-        if (redactor) rows = rows.map(redactor)
+        const rows = await reader.findMany(key)
+        for (const r of rows) hasher.add(r)
         const { content, rows: count, columns } = serializeRows(rows)
-        written = { rows: count, sha: sha256(content), changed: writeIfChanged(target, content), columns }
+        written = { rows: count, sha: sha256(content), changed: writeIfChanged(target, content), columns, dbState: hasher.digest() }
       }
 
-      // With a known schema the manifest carries canonical types (datetime, uuid, ...), not just JS types.
       const columns = schemaTable
         ? Object.fromEntries(
             schemaTable.columns
@@ -165,23 +151,25 @@ export async function exportSnapshot(options: ExportOptions): Promise<ExportResu
           )
         : written.columns
 
-      const redacted = Object.keys(redact?.[file] ?? {}).sort()
-      manifest.tables[file] = { rows: written.rows, sha256: written.sha, columns, ...(redacted.length ? { redacted } : {}) }
+      manifest.tables[file] = {
+        rows: written.rows,
+        sha256: written.sha,
+        columns,
+        ...(written.dbState ? { dbState: written.dbState } : {}),
+      }
 
       if (written.changed) {
         changed++
-        log(`  ✓ ${file}.ndjson (${written.rows} baris)`)
+        log(`  ✓ ${file}.ndjson (${written.rows} rows)`)
       } else {
         unchanged++
       }
     }
   }
 
-  // One consistent read-only view of the whole database when the adapter supports it.
   if (adapter.readSnapshot) await adapter.readSnapshot(work)
   else await work(adapter)
 
-  // Manifest is written after the data files: if anything above threw, the old manifest still matches the old files.
   if (writeIfChanged(path.join(dataDir, MANIFEST_FILE), JSON.stringify(manifest, null, 2) + '\n')) {
     log(`  ✓ ${MANIFEST_FILE}`)
   }
@@ -194,6 +182,6 @@ export async function exportSnapshot(options: ExportOptions): Promise<ExportResu
     }
   }
 
-  log(`\nSelesai: ${changed} file diperbarui, ${unchanged} tidak berubah.`)
+  log(`\nDone: ${changed} files updated, ${unchanged} unchanged.`)
   return { changed, unchanged }
 }

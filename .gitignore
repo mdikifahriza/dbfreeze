@@ -2,5 +2,5 @@ node_modules
 dist
 *.tgz
 
-# Test-suite dikerjakan lokal — tidak dipublish ke repo publik
+# The test suite is worked on locally — not published to the public repo
 /test/

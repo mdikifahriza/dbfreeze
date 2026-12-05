@@ -1,14 +1,5 @@
 import type { SqlClient } from './types'
 
-/**
- * Wrap a `pg` Pool (or a single connected `pg.Client`). dbfreeze never imports `pg` itself —
- * you pass in your own instance:
- *
- *   import { Pool } from 'pg'
- *   const client = pgClient(new Pool({ connectionString: process.env.DATABASE_URL }))
- *
- * Prisma/Drizzle users: use the same DATABASE_URL, the snapshot is taken at SQL level.
- */
 export function pgClient(pool: any): SqlClient {
   const isPool = typeof pool.totalCount === 'number'
 
@@ -20,12 +11,11 @@ export function pgClient(pool: any): SqlClient {
         await q.query(sql, params)
       },
       transaction: async (fn, options) => {
-        if (inTransaction) return fn(self) // already inside one: join it
+        if (inTransaction) return fn(self)
         const conn = isPool ? await q.connect() : q
         let broken = false
         try {
           await conn.query(options?.mode === 'read' ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN')
-          // Snapshot values are UTC by contract; make array_out / any raw text rendering follow suit.
           if (options?.mode === 'read') await conn.query("SET LOCAL TIME ZONE 'UTC'")
           try {
             const result = await fn(wrap(conn, true))
@@ -35,7 +25,7 @@ export function pgClient(pool: any): SqlClient {
             try {
               await conn.query('ROLLBACK')
             } catch {
-              broken = true // connection already broken: do not return it to the pool
+              broken = true
             }
             throw err
           }
@@ -53,12 +43,6 @@ export function pgClient(pool: any): SqlClient {
   return wrap(pool, false)
 }
 
-/**
- * Wrap a `mysql2/promise` Pool (or Connection). Create the pool with `charset: 'utf8mb4'`.
- *
- *   import mysql from 'mysql2/promise'
- *   const client = mysql2Client(mysql.createPool({ uri: process.env.DATABASE_URL, charset: 'utf8mb4' }))
- */
 export function mysql2Client(pool: any): SqlClient {
   const isPool = typeof pool.getConnection === 'function'
 
@@ -86,7 +70,6 @@ export function mysql2Client(pool: any): SqlClient {
             try {
               await conn.query('ROLLBACK')
             } catch {
-              /* connection already broken */
             }
             throw err
           }

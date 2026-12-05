@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { ensureGitattributes } from './core/gitattributes'
 
 export type InitDialect = 'postgres' | 'mysql'
 export type ConfigFlavor = 'ts' | 'cjs'
@@ -9,7 +10,6 @@ export interface InitOptions {
   dialect?: InitDialect
   dataDir?: string
   force?: boolean
-  agentDoc?: boolean
   log?: (line: string) => void
 }
 
@@ -17,12 +17,8 @@ export interface InitResult {
   configFile: string
   dialect: InitDialect
   flavor: ConfigFlavor
-  agentDocFile: string | null
   warnings: string[]
 }
-
-const AGENT_BEGIN = '<!-- dbfreeze:begin -->'
-const AGENT_END = '<!-- dbfreeze:end -->'
 
 interface PkgJson {
   type?: string
@@ -42,7 +38,6 @@ function hasDep(pkg: PkgJson, name: string): boolean {
   return !!(pkg.dependencies?.[name] || pkg.devDependencies?.[name])
 }
 
-/** Read `DATABASE_URL` from a .env style text (no variable expansion). */
 export function parseEnvUrl(text: string): string | null {
   const m = text.match(/^\s*(?:export\s+)?DATABASE_URL\s*=\s*(.+?)\s*$/m)
   if (!m) return null
@@ -56,7 +51,6 @@ export function dialectFromUrl(url: string | null | undefined): InitDialect | nu
   return null
 }
 
-/** Decide the engine from (in order): explicit flag, installed driver, DATABASE_URL in env or .env files. */
 export function detectDialect(cwd: string, explicit?: InitDialect): InitDialect | null {
   if (explicit) return explicit
   const pkg = readPkg(cwd)
@@ -76,7 +70,6 @@ export function detectDialect(cwd: string, explicit?: InitDialect): InitDialect 
   return null
 }
 
-/** `.ts` when the project already uses TypeScript/tsx, otherwise a CommonJS `.cjs` (loads on any Node, no tsx needed). */
 export function detectFlavor(cwd: string): ConfigFlavor {
   const pkg = readPkg(cwd)
   if (fs.existsSync(path.join(cwd, 'tsconfig.json')) || hasDep(pkg, 'typescript') || hasDep(pkg, 'tsx')) return 'ts'
@@ -91,9 +84,9 @@ export function renderConfig(dialect: InitDialect, flavor: ConfigFlavor, dataDir
     : `mysql.createPool({ uri: process.env.DATABASE_URL, charset: 'utf8mb4' })`
   const body = `  adapter: createSqlAdapter({ client: ${factory}(${pool}) }),
   dataDir: ${JSON.stringify(dataDir)},
-  // Kosong = semua tabel (kecuali tabel migrasi seperti _prisma_migrations). Isi untuk melewati tabel:
+  // Empty = all tables (except migration tables such as _prisma_migrations). Fill in to skip tables:
   exclude: [],
-  // Snapshot berisi DATA ASLI. Sebelum commit ke git, samarkan kolom sensitif:
+  // The snapshot contains REAL DATA. Before committing to git, mask sensitive columns:
   // redactSalt: process.env.DBFREEZE_SALT,
   // redact: { users: { email: 'fake-email', password_hash: 'hash' } },`
 
@@ -115,31 +108,6 @@ ${body}
 `
 }
 
-/** Short block placed in the project's AGENTS.md so any AI agent finds the full guide shipped inside the package. */
-export function renderAgentBlock(dataDir: string): string {
-  return `${AGENT_BEGIN}
-## dbfreeze (snapshot database)
-
-Project ini memakai \`dbfreeze\`: isi database di-dump ke NDJSON di \`${dataDir}\` dan bisa di-restore.
-- Untuk memahami data: baca \`${dataDir}/SCHEMA.md\` dan \`${dataDir}/*.ndjson\`. Tidak perlu koneksi DB.
-- Panduan lengkap untuk agent: \`node_modules/dbfreeze/AGENTS.md\`.
-- Perintah: \`npx dbfreeze export\`, \`npx dbfreeze seed --dry-run\`, \`npx dbfreeze seed\`.
-- \`seed\` MENIMPA isi tabel di DB yang dituju (lihat \`DATABASE_URL\`). Jangan dijalankan tanpa izin pengguna.
-${AGENT_END}
-`
-}
-
-/** Insert or replace the dbfreeze block, leaving the rest of the file untouched. */
-export function upsertAgentBlock(existing: string | null, block: string): string {
-  if (existing === null || existing.trim() === '') return `# AGENTS.md\n\n${block}`
-  const start = existing.indexOf(AGENT_BEGIN)
-  const end = existing.indexOf(AGENT_END)
-  if (start !== -1 && end !== -1 && end > start) {
-    return existing.slice(0, start) + block.trimEnd() + existing.slice(end + AGENT_END.length)
-  }
-  return existing.replace(/\s*$/, '\n\n') + block
-}
-
 export function runInit(opts: InitOptions): InitResult {
   const { cwd } = opts
   const log = opts.log ?? (() => {})
@@ -148,35 +116,28 @@ export function runInit(opts: InitOptions): InitResult {
 
   const existing = ['ts', 'mts', 'cts', 'js', 'cjs', 'mjs'].map((e) => `dbfreeze.config.${e}`).find((n) => fs.existsSync(path.join(cwd, n)))
   if (existing && !opts.force) {
-    throw new Error(`${existing} sudah ada. Pakai --force untuk menimpa.`)
+    throw new Error(`${existing} already exists. Use --force to overwrite.`)
   }
 
   const dialect = detectDialect(cwd, opts.dialect)
   if (!dialect) {
-    throw new Error('Tidak bisa menebak jenis database. Jalankan: npx dbfreeze init --db postgres  (atau --db mysql)')
+    throw new Error('Could not detect the database type. Run: npx dbfreeze init --db postgres  (or --db mysql)')
   }
 
   const flavor = detectFlavor(cwd)
   const configFile = path.join(cwd, `dbfreeze.config.${flavor === 'ts' ? 'ts' : 'cjs'}`)
   if (existing && existing !== path.basename(configFile)) fs.rmSync(path.join(cwd, existing))
   fs.writeFileSync(configFile, renderConfig(dialect, flavor, dataDir))
-  log(`✓ ${path.basename(configFile)} dibuat (${dialect}, dataDir ${dataDir})`)
+  log(`✓ ${path.basename(configFile)} created (${dialect}, dataDir ${dataDir})`)
+  if (ensureGitattributes(path.resolve(cwd, dataDir))) log(`✓ ${path.join(dataDir, '.gitattributes')} created (LF line endings for *.ndjson)`)
 
   const pkg = readPkg(cwd)
   const driver = dialect === 'postgres' ? 'pg' : 'mysql2'
-  if (!hasDep(pkg, driver)) warnings.push(`Driver belum terpasang. Jalankan: npm install ${driver}`)
-  if (flavor === 'ts' && !hasDep(pkg, 'tsx')) warnings.push('Config berupa .ts. Jalankan: npm install -D tsx')
+  if (!hasDep(pkg, driver)) warnings.push(`Driver is not installed. Run: npm install ${driver}`)
+  if (flavor === 'ts' && !hasDep(pkg, 'tsx')) warnings.push('Config is a .ts file. Run: npm install -D tsx')
   if (!process.env.DATABASE_URL && !['.env', '.env.local'].some((f) => fs.existsSync(path.join(cwd, f)))) {
-    warnings.push('DATABASE_URL belum diatur. Isi di .env atau environment.')
+    warnings.push('DATABASE_URL is not set. Add it to .env or the environment.')
   }
 
-  let agentDocFile: string | null = null
-  if (opts.agentDoc !== false) {
-    agentDocFile = path.join(cwd, 'AGENTS.md')
-    const prev = fs.existsSync(agentDocFile) ? fs.readFileSync(agentDocFile, 'utf8') : null
-    fs.writeFileSync(agentDocFile, upsertAgentBlock(prev, renderAgentBlock(dataDir)))
-    log(`✓ AGENTS.md ${prev === null ? 'dibuat' : 'diperbarui'} (petunjuk untuk AI agent)`)
-  }
-
-  return { configFile, dialect, flavor, agentDocFile, warnings }
+  return { configFile, dialect, flavor, warnings }
 }

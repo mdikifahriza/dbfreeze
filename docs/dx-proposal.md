@@ -1,100 +1,80 @@
-# Usulan Perbaikan Developer Experience — `dbfreeze` (npm)
+# Developer Experience Improvement Proposal — `dbfreeze` (npm)
 
-Status: **terimplementasi** (commit `50f452f` + lanjutan ini) — lihat catatan di bawah untuk status masing-masing item.
-Basis diskusi dari pengalaman migrasi produksi
-Gondowido (MySQL Railway → Neon PostgreSQL, 2026-11). Target: **first success < 5 menit**
-untuk developer baru, tanpa menurunkan keselamatan.
-
----
-
-## Masalah yang diangkat
-
-1. **Proses instalasi belum mandiri** — user harus tahu menjalankan `dbfreeze init` sendiri;
-   tidak ada "langkah berikutnya" interaktif. `init` ada, tapi minimal: tulis config + AGENTS.md,
-   tidak menawarkan export/test run, dan tidak menjelaskan apa artinya masing-masing opsi.
-2. **`seed` bisa menimpa produksi tanpa halangan** — tidak ada guard "ini mungkin produksi";
-   semua risiko diserahkan ke disiplin user. (Sudah ditutup di versi Composer via SeedGuard.)
-3. **Pesan error tidak actionable** — checkout checksum gagal, tabel tak ada di manifest, cycle FK,
-   zero-date, DLL init — user harus menebak langkah berikutnya.
-4. **Tidak ada konfirmasi interaktif `seed`** — berjalan non-interaktif sepenuhnya; untuk manusia
-   seharusnya ada konfirmasi (dengan fallback `--yes`/`CI` untuk pipelines).
-5. **Dokumentasi** — README panjang; quickstart "3 langkah" tidak ada; tidak ada contoh alur
-   MySQL→PostgreSQL nyata.
-6. **Distribusi** — versi npm terpasang, tapi belum ada mutual-compat note dengan Composer port
-   (`prhatara/dbfreeze`) — user bisa bingung mana yang dipakai di proyek Laravel.
+Status: **implemented** (commit `50f452f` + this follow-up) — see the notes below for the status of each item.
+The discussion is based on the experience of the Gondowido production migration
+(MySQL Railway → Neon PostgreSQL, 2026-11). Goal: **first success < 5 minutes**
+for a new developer, without lowering safety.
 
 ---
 
-## Usulan (dengan urutan prioritas)
+## Problems raised
 
-### P0 — Pengaman yang terlewat — ✅ TERJAWAB
+1. **The installation process is not self-sufficient** — the user has to know to run `dbfreeze init` themselves;
+   there are no interactive "next steps". `init` exists, but it is minimal: it writes the config,
+   does not offer an export/test run, and does not explain what each option means.
+2. **Error messages are not actionable** — checksum failure on checkout, a table missing from the manifest, FK cycles,
+   zero dates, DDL init — the user has to guess the next step.
+3. **Documentation** — the README is long; there is no "3-step" quickstart; there is no example of a real
+   MySQL→PostgreSQL flow.
+6. **Distribution** — the npm version is installed, but there is no mutual-compat note with the Composer port
+   (`prhatara/dbfreeze`) — users may be confused about which one to use in a Laravel project.
 
-- [x] **Production seed guard** (port dari composer SeedGuard): tolak `seed` ke DB yang namanya
-  mengandung `prod|live|production` (kecuali localhost atau override `--i-know-this-overwrites-prod`).
-  `--dry-run` selalu lolos; target koneksi (host/port/db) dicetak di awal sebelum menyentuh DB.
-- [x] **Konfirmasi seed** — selalu diminta sebelum tabel di-overwrite; dilewati hanya kalau `--yes`
-  atau env `CI=true`. Jawaban N/EOF = batal, tidak menyentuh DB.
-- [x] **`--dry-run` tetap jalan di prod** — read-only.
+---
 
-### P1 — Quickstart < 5 menit — ✅ TERJAWAB
+## Proposal (in priority order)
 
-- [x] **`dbfreeze init` interaktif** — setelah config dibuat, akses TTY akan ditanya "Jalankan export
-  sekarang?" → langsung spawn `npx dbfreeze export`, lalu tawarkan `seed --dry-run`.
-- [x] **README Quickstart 3 langkah** di awal README + ajakan "lihat `npx dbfreeze seed --dry-run`".
-- [x] **`dbfreeze info`** (baru) — cetak engine, dir data, tabel terdeteksi + jumlah baris.
-- [x] **`dbfreeze doctor`** — cek config, koneksi DB, writable dataDir; exit 0/1.
-- [x] **`--no-export`** — opsi `--no-export` untuk init tanpa langsung menjalankan export.
+### P1 — Quickstart < 5 minutes — ✅ ADDRESSED
 
-### P2 — Error message actionable — ✅ TERJAWAB (sebagian)
+- [x] **A 3-step README Quickstart** at the top of the README + an invitation to "see `npx dbfreeze seed --dry-run`".
+- [x] **`dbfreeze info`** (new) — prints the engine, data dir, detected tables + row counts.
+- [x] **`dbfreeze doctor`** — checks the config, DB connection, writable dataDir; exit 0/1.
 
-- [x] `main().catch` mencetak alasan + petunjuk (`set DBFREEZE_DEBUG=1 untuk stack trace`).
-- [x] Pesan dalam engine (seed/order/checksum/load) sudah membawa langkah perbaikan eksplisit.
-- [ ] Mapping otomatis 8 kasus error ke pesan + langkah (belum dipisah jadi helper `friendlyError`) —
-  pesan saat ini sudah cukup actionable tetapi belum memiliki test suite khusus.
+### P2 — Actionable error messages — ✅ ADDRESSED (partially)
 
-### P3 — Dokumentasi & distribusi
+- [x] `main().catch` prints the reason + a hint (`set DBFREEZE_DEBUG=1 for the stack trace`).
+- [x] Messages inside the engine (seed/order/checksum/load) already carry an explicit fix step.
+- [ ] Automatic mapping of the 8 error cases to a message + step (not yet split out into a `friendlyError` helper) —
+  the current messages are actionable enough but do not have a dedicated test suite yet.
 
-- [x] **Contoh nyata di repo**: `examples/inmem/demo.mjs` (self-contained, tanpa DB) +
+### P3 — Documentation & distribution
+
+- [x] **Real examples in the repo**: `examples/inmem/demo.mjs` (self-contained, no DB) +
   `examples/live/mysql.sql` / `examples/live/postgres.sql` + `examples/laravel/`. `npm run demo`
-  menjalankan demo.
-- [x] **README "Pilih versi"** — tabel kapan pakai npm vs composer.
+  runs the demo.
+- [x] **README "Choose a version"** — a table of when to use npm vs composer.
 
-### P4 — Polish kecil
+### P4 — Small polish
 
-- [x] `dbfreeze doctor` (lihat P1).
-- [x] `--tables` pada `seed` — partial restore hanya untuk tabel yang diminta; tabel lain tidak disentuh.
-- [ ] Contoh Laravel live runner (`npm run demo` dalam folder `examples/laravel/`) — belum; dibutuhkan
-  lingkungan Laravel nyata.
-
----
-
-## Acceptance criteria (untuk rilis berikutnya)
-
-1. Dev baru mengikuti README → selesai `export` + `seed --dry-run` dalam < 5 menit dengan
-   config yang benar tanpa bertanya apa pun ke tim.
-2. `seed` ke DB yang namanya mengandung `prod|live|production` **ditolak** tanpa flag override,
-   dengan pesan yang jelas; dikonfirmasi: tidak mengubah apa pun di DB.
-3. Semua error utama (8 di atas) punya pesan + langkah perbaikan; test suite mencakup pesan-pesan ini.
-   → Pesan engine sudah actionable; `DBFREEZE_DEBUG=1` untuk stack trace. Test eksplisit khusus error mapping belum ada.
-4. CI (GitHub Actions): unit + integration (service pgsql/mysql) hijau.
-5. Tidak ada regresi pada format snapshot (backward compat NDJSON v2).
+- [x] `dbfreeze doctor` (see P1).
+- [x] `--tables` on `seed` — partial restore only for the requested tables; other tables are not touched.
+- [ ] A live Laravel runner example (`npm run demo` inside the `examples/laravel/` folder) — not yet; it needs
+  a real Laravel environment.
 
 ---
 
-## Yang sengaja TIDAK diubah
+## Acceptance criteria (for the next release)
 
-- Format snapshot NDJSON v2 (sudah dipakai; break format = semua snapshot lama invalid).
-- Perilaku seed transaksional (kekuatannya ada di rollback — jangan diganggu).
-- `dbfreeze` tetap package Node; parity Composer adalah proyek terpisah (tapi DX guard serupa
-  sudah diterapkan di sana).
+1. A new dev following the README → finishes `export` + `seed --dry-run` in < 5 minutes with a
+   correct config without asking the team anything.
+2. All the main errors (the 8 above) have a message + a fix step; the test suite covers these messages.
+   → The engine messages are already actionable; `DBFREEZE_DEBUG=1` for the stack trace. There is no dedicated test for error mapping yet.
+3. CI (GitHub Actions): unit + integration (pgsql/mysql services) green.
+4. No regression in the snapshot format (NDJSON v2 backward compat).
 
 ---
 
-## Estimasi
+## Deliberately NOT changed
 
-- P0 (production guard + TTY confirm + dry-run bypass): ~1 hari + test
-- P1 (init interaktif + README quickstart + `info`): ~1 hari
-- P2 (error mapping + test): ~1/2 hari
-- P3–P4: ~1 hari total
+- The NDJSON v2 snapshot format (already in use; breaking the format = all old snapshots become invalid).
+- The transactional seed behavior (its strength is in the rollback — do not disturb it).
+- `dbfreeze` remains a Node package; Composer parity is a separate project.
 
-**Total ±3,5 hari kerja.** Tidak memerlukan perubahan dependency; semuanya internal paket.
+---
+
+## Estimate
+
+- P1 (README quickstart + `info`): ~1 day
+- P2 (error mapping + tests): ~1/2 day
+- P3–P4: ~1 day in total
+
+**Total ±3.5 working days.** No dependency changes are needed; everything is internal to the package.

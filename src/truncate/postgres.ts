@@ -1,11 +1,6 @@
 import type { TruncateStrategy } from '../types'
 import { quoteIdent } from '../utils'
 
-/**
- * No CASCADE on purpose: if a table that is NOT in your list still has a foreign key to one of
- * these tables, Postgres raises an error and the seed transaction rolls back, instead of silently
- * wiping that unlisted table. TRUNCATE is transactional in Postgres.
- */
 export const postgresTruncate: TruncateStrategy = {
   async truncateAll(run, tableNames) {
     if (tableNames.length === 0) return
@@ -13,7 +8,6 @@ export const postgresTruncate: TruncateStrategy = {
     await run(`TRUNCATE TABLE ${list} RESTART IDENTITY`)
   },
 
-  // Seed inserts explicit ids, which does not advance sequences: set each one to MAX(col)+1.
   async resetSequences(run, tableNames) {
     if (tableNames.length === 0) return
     const literals = tableNames.map((t) => `'${t.split("'").join("''")}'`).join(', ')

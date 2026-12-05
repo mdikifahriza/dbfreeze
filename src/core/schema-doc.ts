@@ -16,7 +16,6 @@ export interface SchemaJson {
   >
 }
 
-/** `_schema.json`: structure of every exported table, so a reader (human or AI) needs no DB connection. */
 export function buildSchemaJson(schema: DbSchema, tables: TableConfig[], deferred: DeferredColumns): SchemaJson {
   const out: SchemaJson = { version: 2, dialect: schema.dialect, tables: {} }
   for (const { key, file } of [...tables].sort((a, b) => (a.file < b.file ? -1 : 1))) {
@@ -38,33 +37,32 @@ export function buildSchemaJson(schema: DbSchema, tables: TableConfig[], deferre
   return out
 }
 
-/** `SCHEMA.md`: the same information as readable text. No timestamps, so it stays diff-friendly. */
 export function buildSchemaMarkdown(schema: SchemaJson, manifest: Manifest): string {
   const names = Object.keys(schema.tables)
   const lines: string[] = [
-    '# Skema snapshot',
+    '# Snapshot schema',
     '',
-    `Dialect sumber: ${schema.dialect} · ${names.length} tabel. Dibuat otomatis oleh \`dbfreeze export\`, jangan diedit.`,
-    'Nilai di file `.ndjson` mengikuti tipe di bawah: datetime = ISO-8601 UTC, bytes = base64, decimal = string.',
+    `Source dialect: ${schema.dialect} · ${names.length} tables. Generated automatically by \`dbfreeze export\`, do not edit.`,
+    'Values in `.ndjson` files follow the types below: datetime = ISO-8601 UTC, bytes = base64, decimal = string.',
     '',
   ]
 
   for (const name of names) {
     const t = schema.tables[name]
     const m = manifest.tables[name]
-    lines.push(`## ${name}${m ? ` (${m.rows} baris)` : ''}`, '')
-    lines.push(`Primary key: ${t.primaryKey.length ? t.primaryKey.join(', ') : '(tidak ada)'}`, '')
-    lines.push('| Kolom | Tipe | Null | Catatan |', '|---|---|---|---|')
+    lines.push(`## ${name}${m ? ` (${m.rows} rows)` : ''}`, '')
+    lines.push(`Primary key: ${t.primaryKey.length ? t.primaryKey.join(', ') : '(none)'}`, '')
+    lines.push('| Column | Type | Null | Notes |', '|---|---|---|---|')
     for (const c of t.columns) {
       const notes: string[] = []
       if (t.primaryKey.includes(c.name)) notes.push('PK')
       for (const f of t.foreignKeys) {
         const i = f.columns.indexOf(c.name)
-        if (i !== -1) notes.push(`FK → ${f.refTable}.${f.refColumns[i]}${t.deferredColumns?.includes(c.name) ? ' (ditunda)' : ''}`)
+        if (i !== -1) notes.push(`FK → ${f.refTable}.${f.refColumns[i]}${t.deferredColumns?.includes(c.name) ? ' (deferred)' : ''}`)
       }
-      if (c.generated) notes.push('generated, tidak di-export')
-      if (m?.redacted?.includes(c.name)) notes.push('disamarkan')
-      lines.push(`| ${c.name} | ${c.type} | ${c.nullable ? 'ya' : 'tidak'} | ${notes.join('; ')} |`)
+      if (c.generated) notes.push('generated, not exported')
+      if (m?.redacted?.includes(c.name)) notes.push('masked')
+      lines.push(`| ${c.name} | ${c.type} | ${c.nullable ? 'yes' : 'no'} | ${notes.join('; ')} |`)
     }
     lines.push('')
   }

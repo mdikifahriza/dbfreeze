@@ -3,7 +3,6 @@ import type { DbSchema } from '../sql/types'
 import { analyzeForeignKeys, type FkEdge } from './graph'
 import { assertSafeFileName } from '../utils'
 
-/** Migration bookkeeping tables: skipped when the table list is derived from the database. */
 export const MIGRATION_TABLES = [
   '_prisma_migrations',
   '__drizzle_migrations',
@@ -19,12 +18,9 @@ export const MIGRATION_TABLES = [
 
 export interface ResolveOptions {
   adapter: SnapshotAdapter
-  /** Explicit list (Prisma/Drizzle flow). When omitted, it is derived from the database. */
   tables?: TableConfig[]
   deferredColumns?: DeferredColumns
-  /** Table names left out when deriving from the database (on top of MIGRATION_TABLES). */
   exclude?: readonly string[]
-  /** Derive exactly these tables (seed uses the tables found in the snapshot's manifest). */
   only?: readonly string[]
   log?: (msg: string) => void
 }
@@ -32,15 +28,10 @@ export interface ResolveOptions {
 export interface Resolved {
   tables: TableConfig[]
   deferredColumns: DeferredColumns
-  /** table `file` name -> primary key columns (only known when the adapter can introspect) */
   primaryKeys: Record<string, string[]>
   schema?: DbSchema
 }
 
-/**
- * Work out which tables to snapshot, their insert order (`dependsOn`) and which FK columns to defer.
- * With an introspecting adapter (`createSqlAdapter`) everything comes from the live database.
- */
 export async function resolveTables({ adapter, tables, deferredColumns, exclude, only, log = console.log }: ResolveOptions): Promise<Resolved> {
   const schema = adapter.introspect ? await adapter.introspect() : undefined
 
@@ -56,13 +47,13 @@ export async function resolveTables({ adapter, tables, deferredColumns, exclude,
   }
 
   if (!schema) {
-    throw new Error('`tables` tidak diisi dan adapter tidak bisa membaca struktur database. Isi `tables` di config, atau pakai createSqlAdapter.')
+    throw new Error('`tables` is not set and the adapter cannot read the database structure. Set `tables` in the config, or use createSqlAdapter.')
   }
 
   const skip = new Set([...MIGRATION_TABLES, ...(exclude ?? [])])
   const names = only ? [...only].sort() : Object.keys(schema.tables).filter((n) => !skip.has(n)).sort()
   for (const n of names) {
-    if (!schema.tables[n]) throw new Error(`Tabel "${n}" tidak ada di database (${schema.dialect}, schema/database aktif).`)
+    if (!schema.tables[n]) throw new Error(`Table "${n}" does not exist in the database (${schema.dialect}, active schema/database).`)
     assertSafeFileName(n)
   }
 

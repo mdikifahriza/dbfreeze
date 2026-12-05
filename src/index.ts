@@ -7,6 +7,12 @@ export type { ExportOptions, ExportResult } from './core/export'
 export { seedFromSnapshot } from './core/seed'
 export type { SeedOptions } from './core/seed'
 
+export { pushFromFiles, validateRows } from './core/push'
+export type { PushOptions, PushResult } from './core/push'
+export { resealManifest, listNdjsonTables } from './core/reseal'
+export type { ResealOptions, ResealResult } from './core/reseal'
+export { ensureGitattributes } from './core/gitattributes'
+
 export { orderTables } from './core/order'
 export { resolveTables, MIGRATION_TABLES } from './core/resolve'
 export type { ResolveOptions, Resolved } from './core/resolve'
@@ -16,19 +22,14 @@ export type { Manifest, ManifestTable } from './core/manifest'
 export { buildSchemaJson, buildSchemaMarkdown } from './core/schema-doc'
 export type { SchemaJson } from './core/schema-doc'
 
-export { makeRedactor, isSensitiveColumn } from './core/redact'
-export type { RedactConfig, RedactRule } from './core/redact'
-
 export { encodeValue, decodeValue } from './codec'
 
-// ORM-free SQL mode (Postgres / MySQL)
 export { createSqlAdapter } from './adapters/sql-adapter'
 export type { SqlAdapter, SqlAdapterOptions } from './adapters/sql-adapter'
 export { pgClient, mysql2Client } from './sql/clients'
 export { introspectSchema } from './sql/introspect'
 export type { SqlClient, DbSchema, TableSchema, ColumnSchema, ForeignKeySchema, CanonicalType, Dialect } from './sql/types'
 
-// ORM adapters
 export { createPrismaAdapter } from './adapters/prisma-adapter'
 export type { PrismaAdapterOptions } from './adapters/prisma-adapter'
 

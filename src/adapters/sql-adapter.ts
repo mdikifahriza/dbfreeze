@@ -8,19 +8,12 @@ import { quoteIdent } from '../utils'
 
 export interface SqlAdapterOptions {
   client: SqlClient
-  /** Defaults per dialect. Override e.g. `createMysqlTruncate({ ignoreForeignKeys: true })`. */
   truncateStrategy?: TruncateStrategy
-  /** Receives data warnings (e.g. MySQL zero dates turned into NULL). Defaults to console.warn. */
   warn?: (msg: string) => void
 }
 
 export type SqlAdapter = SnapshotAdapter & { close(): Promise<void> }
 
-/**
- * ORM-free adapter: reads and writes through plain SQL on the table and column names the
- * database really has. `tableKey` = real table name. Works the same for Prisma, Drizzle,
- * Knex or no ORM at all, and lets a snapshot move between MySQL and Postgres.
- */
 export function createSqlAdapter({ client, truncateStrategy, warn = console.warn }: SqlAdapterOptions): SqlAdapter {
   const strategy = truncateStrategy ?? (client.dialect === 'postgres' ? postgresTruncate : mysqlTruncate)
   let schemaPromise: Promise<DbSchema> | undefined
@@ -31,7 +24,6 @@ export function createSqlAdapter({ client, truncateStrategy, warn = console.warn
     warn(`⚠️  ${msg}`)
   }
 
-  /** Schema is read once per adapter (fine for a CLI run; create a new adapter after a migration). */
   const loadSchema = (c: SqlClient): Promise<DbSchema> => {
     if (!schemaPromise) {
       const p = introspectSchema(c)
@@ -45,7 +37,7 @@ export function createSqlAdapter({ client, truncateStrategy, warn = console.warn
 
   async function tableOf(c: SqlClient, name: string): Promise<TableSchema> {
     const t = (await loadSchema(c)).tables[name]
-    if (!t) throw new Error(`Tabel "${name}" tidak ditemukan di database (${c.dialect}, schema/database aktif).`)
+    if (!t) throw new Error(`Table "${name}" not found in the database (${c.dialect}, active schema/database).`)
     return t
   }
 
@@ -53,7 +45,6 @@ export function createSqlAdapter({ client, truncateStrategy, warn = console.warn
   const qi = (c: SqlClient, name: string) => quoteIdent(name, quoteChar(c))
   const ph = (c: SqlClient, i: number) => (c.dialect === 'postgres' ? `$${i}` : '?')
 
-  /** MySQL: read/write TIMESTAMP columns as UTC regardless of the server's zone. */
   async function withSession<T>(c: SqlClient, fn: () => Promise<T>): Promise<T> {
     if (c.dialect !== 'mysql') return fn()
     await c.execute('SET @dbfreeze_tz = @@session.time_zone')
@@ -70,8 +61,8 @@ export function createSqlAdapter({ client, truncateStrategy, warn = console.warn
     const bad = cols.find((col) => col.type === 'unsupported')
     if (bad) {
       throw new Error(
-        `Kolom ${t.name}.${bad.name} bertipe "${bad.dbType}" belum didukung (mis. array, bit, geometry, interval). ` +
-          'Tabel ini tidak bisa di-snapshot; keluarkan dengan opsi `exclude`.',
+        `Column ${t.name}.${bad.name} has type "${bad.dbType}", which is not supported yet (e.g. array, bit, geometry, interval). ` +
+          'This table cannot be snapshotted; leave it out with the `exclude` option.',
       )
     }
     return cols
@@ -96,10 +87,6 @@ export function createSqlAdapter({ client, truncateStrategy, warn = console.warn
         return raw.map((r) => mapRow(t, cols, r))
       },
 
-      /**
-       * Stream a table in primary-key order, `batchSize` rows at a time (keyset pagination, so
-       * memory stays flat). Call it through `readSnapshot` to keep one consistent view.
-       */
       async *findBatches(key, batchSize) {
         const t = await tableOf(c, key)
         const cols = readableColumns(t)
@@ -110,7 +97,6 @@ export function createSqlAdapter({ client, truncateStrategy, warn = console.warn
         const size = Math.max(1, Math.floor(batchSize))
         const pk = t.primaryKey
         const pkList = pk.map((n) => qi(c, n)).join(', ')
-        // Raw PK values (untouched by selectExpression) are fetched extra, to feed the next page's cursor.
         const select =
           cols.map((col) => `${selectExpression(c.dialect, col)} AS ${qi(c, col.name)}`).join(', ') +
           ', ' +
@@ -135,24 +121,40 @@ export function createSqlAdapter({ client, truncateStrategy, warn = console.warn
         if (rows.length === 0) return
         const t = await tableOf(c, key)
         const byName = new Map(t.columns.map((x) => [x.name, x]))
-        const cols = Object.keys(rows[0])
-          .map((n) => {
-            const col = byName.get(n)
-            if (!col) throw new Error(`Kolom "${key}.${n}" ada di snapshot tapi tidak ada di database tujuan.`)
-            return col
-          })
-          .filter((col) => !col.generated)
-        if (cols.length === 0) return
 
-        const params: unknown[] = []
-        const tuples = rows.map(
-          (row) => '(' + cols.map((col) => (params.push(toDb(c.dialect, col, row[col.name])), ph(c, params.length))).join(', ') + ')',
-        )
-        const override = c.dialect === 'postgres' && cols.some((col) => col.identityAlways) ? 'OVERRIDING SYSTEM VALUE ' : ''
-        await c.execute(
-          `INSERT INTO ${qi(c, t.name)} (${cols.map((col) => qi(c, col.name)).join(', ')}) ${override}VALUES ${tuples.join(', ')}`,
-          params,
-        )
+        const groups = new Map<string, Row[]>()
+        for (const row of rows) {
+          const names = Object.keys(row)
+          for (const n of names) {
+            if (!byName.has(n)) {
+              throw new Error(
+                `Column "${key}.${n}" exists in the snapshot but not in the target database. ` +
+                  `Known columns: ${t.columns.map((x) => x.name).join(', ')}.`,
+              )
+            }
+          }
+          const sig = names.join('\u0000')
+          const g = groups.get(sig)
+          if (g) g.push(row)
+          else groups.set(sig, [row])
+        }
+
+        for (const group of groups.values()) {
+          const cols = Object.keys(group[0])
+            .map((n) => byName.get(n)!)
+            .filter((col) => !col.generated)
+          if (cols.length === 0) continue
+
+          const params: unknown[] = []
+          const tuples = group.map(
+            (row) => '(' + cols.map((col) => (params.push(toDb(c.dialect, col, row[col.name])), ph(c, params.length))).join(', ') + ')',
+          )
+          const override = c.dialect === 'postgres' && cols.some((col) => col.identityAlways) ? 'OVERRIDING SYSTEM VALUE ' : ''
+          await c.execute(
+            `INSERT INTO ${qi(c, t.name)} (${cols.map((col) => qi(c, col.name)).join(', ')}) ${override}VALUES ${tuples.join(', ')}`,
+            params,
+          )
+        }
       },
 
       async updateWhere(key, where, data) {
@@ -161,7 +163,7 @@ export function createSqlAdapter({ client, truncateStrategy, warn = console.warn
         const params: unknown[] = []
         const bind = (name: string, v: unknown): string => {
           const col = byName.get(name)
-          if (!col) throw new Error(`Kolom "${key}.${name}" tidak ada di database.`)
+          if (!col) throw new Error(`Column "${key}.${name}" does not exist in the database.`)
           params.push(toDb(c.dialect, col, v))
           return `${qi(c, name)} = ${ph(c, params.length)}`
         }

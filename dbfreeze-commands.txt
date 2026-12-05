@@ -1,0 +1,41 @@
+dbfreeze — quick cheat sheet (npm v0.5.1 · composer v0.1.2)
+
+In short
+  Snapshot the DB contents to NDJSON files → restore any time, in a single transaction, with
+  checksum verification. Good for: tracking dev data in git, resetting after testing, being read by AI without a DB connection.
+
+npm
+  npm i dbfreeze pg          # or mysql2
+  npx dbfreeze init           # detect the engine, create the config
+  npx dbfreeze info           # detected tables + row counts (no dump)
+  npx dbfreeze export         # dump all tables to ndjson + manifest (read-only)
+  npx dbfreeze seed --dry-run # validate the snapshot (does not touch the DB)
+  npx dbfreeze seed           # restore
+  npx dbfreeze push --check   # test your edits of data/*.ndjson (rolled back, no effect)
+  npx dbfreeze push           # apply your edits of data/*.ndjson, manifest follows automatically
+  npx dbfreeze reseal         # bring the manifest in sync with the files (no DB)
+  npm uninstall dbfreeze
+
+composer
+  composer require prhatara/dbfreeze
+  php artisan dbfreeze:install  # detect the engine, create the config
+  php artisan dbfreeze:export   # dump all tables
+  php artisan dbfreeze:seed --dry-run
+  php artisan dbfreeze:seed
+  composer remove prhatara/dbfreeze
+
+Types & features
+  Types: int, bigint, decimal, float, bool, text, uuid, enum, datetime (ISO UTC),
+         date, time, json, bytes (base64), bit, array (postgres)
+  Consistent export (one read-only transaction), streaming, flat memory.
+  Redaction (optional, deterministic): hash / fake-email / mask / fake-text / null / callable.
+  Manifest: sha256 + row count + column types.
+  Seed: 1 transaction, TRUNCATE+INSERT+FK patch, automatic rollback on failure.
+
+Npm-only extras: info, doctor (checks config/connection/writable dataDir), --tables (partial restore),
+                 generate (Prisma → tables+dependsOn).
+Composer-only:   Laravel-specific — Artisan commands, config/dbfreeze.php (publish tag dbfreeze-config).
+                 (No info/doctor/generate — use npm if you need a quick DB inspection.)
+
+Connection target
+  The target (host/port/db) is printed at the start of seed, without credentials.

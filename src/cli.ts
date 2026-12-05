@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import path from 'node:path'
 import fs from 'node:fs'
-import readline from 'node:readline/promises'
 import type { DbfreezeConfig } from './types'
 
 const CONFIG_CANDIDATES = [
@@ -22,40 +21,43 @@ function findConfig(cwd: string): { file: string; ext: string } | null {
 }
 
 function printUsage() {
-  console.log(`dbfreeze — snapshot export/seed, agnostik ORM & DB
+  console.log(`dbfreeze — snapshot export/seed, ORM & DB agnostic
 
-Pemakaian:
-  npx dbfreeze init [--db postgres|mysql] [--dir ./data] [--force] [--no-agent-doc] [--no-export]
-                           Buat dbfreeze.config.(ts|cjs) awal + AGENTS.md untuk AI agent.
-                           Dengan TTY interaktif: menawarkan langsung menjalankan export setelah config dibuat.
+Usage:
+  npx dbfreeze init [--db postgres|mysql] [--dir ./data] [--force]
+                           Create an initial dbfreeze.config.(ts|cjs).
   npx dbfreeze generate [--schema <path>] [--out <path>]
-                           Baca schema.prisma, tulis daftar tabel otomatis
+                           Read schema.prisma and write the table list automatically
   npx dbfreeze export [--tables a,b] [--no-doc]
-                           Dump semua tabel ke NDJSON + manifest.json (+ _schema.json, SCHEMA.md
-                           kalau adapter bisa membaca struktur DB). --tables = export parsial.
+                           Dump all tables to NDJSON + manifest.json (+ _schema.json, SCHEMA.md
+                           if the adapter can read the DB structure). --tables = partial export.
   npx dbfreeze info [--tables a,b]
-                           Cetak engine, koneksi, dan jumlah baris per tabel (tanpa dump)
-  npx dbfreeze doctor      Cek config, koneksi DB, dan writable dataDir
-  npx dbfreeze seed       Restore snapshot kembali ke DB (satu transaksi, rollback kalau gagal)
-  npx dbfreeze seed --tables users,posts   Restore hanya tabel tertentu (partial restore)
-                           Catatan: tabel lain TIDAK di-truncate dan tidak di-restore
+                           Print the engine, connection, and row count per table (no dump)
+  npx dbfreeze doctor      Check the config, the DB connection, and that dataDir is writable
+  npx dbfreeze seed       Restore the snapshot back into the DB (one transaction, rolled back on failure)
+  npx dbfreeze seed --tables users,posts   Restore only specific tables (partial restore)
+                           Note: other tables are NOT truncated and NOT restored
   npx dbfreeze seed --dry-run
-                           Cek snapshot (checksum, urutan insert) tanpa menyentuh DB
+                           Validate the snapshot (checksums, insert order) without touching the DB
 
-  Opsi seed:
-    --yes                    Lewati konfirmasi interaktif (untuk CI/pipeline)
-    --i-know-this-overwrites-prod   Override: seed ke DB yang namanya terlihat seperti produksi
-                                    (nama mengandung prod/live/production)
+Edit data through files (for AI / manual):
+  npx dbfreeze push --check [--tables a,b]
+                           Load data/*.ndjson files into the DB inside a transaction, then ALWAYS roll back.
+                           Gives real errors from the DB (FK, UNIQUE, NOT NULL) without changing anything.
+  npx dbfreeze push [--tables a,b] [--force]
+                           Apply your edits of data/*.ndjson to the DB (one transaction), then manifest.json
+                           automatically follows the files. Refuses if the DB contents changed since the last
+                           export/push (that data would be lost); --force overwrites anyway.
+  npx dbfreeze reseal [--tables a,b]
+                           Recompute rows/sha256/columns in manifest.json from the files (no DB),
+                           so hand-made edits are accepted by \`seed\`.
 
-  Guard keamanan (untuk seed):
-    - Target koneksi (host/port/database) dicetak SEBELUM menyentuh DB
-    - Seed ke DB yang namanya mengandung prod|live|production diblokir
-    - --dry-run selalu lolos (read-only); localhost selalu boleh
+  Before touching the DB, seed prints the connection target (host/port/database, no credentials).
 
 Default --schema: ./prisma/schema.prisma
 Default --out:    ./dbfreeze.tables.generated.ts
 
-Butuh file "dbfreeze.config.ts" (atau .js) di root project. Mode SQL (tanpa ORM, tabel dibaca dari DB):
+Requires a "dbfreeze.config.ts" (or .js) file in the project root. SQL mode (no ORM, tables read from the DB):
 
   import { defineConfig, createSqlAdapter, pgClient } from 'dbfreeze'
   import { Pool } from 'pg'
@@ -65,14 +67,14 @@ Butuh file "dbfreeze.config.ts" (atau .js) di root project. Mode SQL (tanpa ORM,
     dataDir: './data',
   })
 
-Mode ORM: isi juga \`tables\` (lihat \`npx dbfreeze generate\` untuk Prisma).
+ORM mode: also set \`tables\` (see \`npx dbfreeze generate\` for Prisma).
 `)
 }
 
 async function loadConfig(cwd: string): Promise<DbfreezeConfig> {
   const found = findConfig(cwd)
   if (!found) {
-    console.error(`❌ Tidak ketemu dbfreeze.config.(ts|js) di ${cwd}`)
+    console.error(`❌ Could not find dbfreeze.config.(ts|js) in ${cwd}`)
     printUsage()
     process.exit(1)
   }
@@ -80,25 +82,22 @@ async function loadConfig(cwd: string): Promise<DbfreezeConfig> {
   const isTs = found.ext === '.ts' || found.ext === '.mts' || found.ext === '.cts'
   if (isTs) {
     try {
-      // Mendaftarkan loader TypeScript on-the-fly via `tsx`.
-      // `tsx` cukup ada sebagai devDependency di project pemakai (bukan di dbfreeze).
       require('tsx/cjs')
     } catch {
-      console.error('❌ Config berupa .ts tapi package "tsx" belum terinstall.')
-      console.error('   Jalankan: npm install -D tsx')
+      console.error('❌ The config is a .ts file but the "tsx" package is not installed.')
+      console.error('   Run: npm install -D tsx')
       process.exit(1)
     }
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const mod = require(found.file)
   const config: DbfreezeConfig = mod.default ?? mod
   if (!config?.adapter || !config?.dataDir) {
-    console.error(`❌ ${path.basename(found.file)} harus export { adapter, dataDir }`)
+    console.error(`❌ ${path.basename(found.file)} must export { adapter, dataDir }`)
     process.exit(1)
   }
   if (!config.tables && typeof config.adapter.introspect !== 'function') {
-    console.error(`❌ ${path.basename(found.file)}: isi \`tables\`, atau pakai adapter yang bisa membaca struktur DB (createSqlAdapter).`)
+    console.error(`❌ ${path.basename(found.file)}: set \`tables\`, or use an adapter that can read the DB structure (createSqlAdapter).`)
     process.exit(1)
   }
   return config
@@ -114,8 +113,8 @@ async function runGenerate(cwd: string) {
   const outPath = path.resolve(cwd, flagValue('--out', 'dbfreeze.tables.generated.ts'))
 
   if (!fs.existsSync(schemaPath)) {
-    console.error(`❌ schema.prisma tidak ditemukan di ${schemaPath}`)
-    console.error('   Pakai --schema <path> kalau lokasinya bukan di prisma/schema.prisma')
+    console.error(`❌ schema.prisma not found at ${schemaPath}`)
+    console.error('   Use --schema <path> if it is not located at prisma/schema.prisma')
     process.exit(1)
   }
 
@@ -123,53 +122,52 @@ async function runGenerate(cwd: string) {
   const tables = readPrismaTables(schemaPath)
 
   if (tables.length === 0) {
-    console.error(`⚠️  Tidak ada "model" yang ketemu di ${schemaPath}`)
+    console.error(`⚠️  No "model" found in ${schemaPath}`)
     process.exit(1)
   }
 
   const { deferredColumns, warnings } = detectDeferredColumns(schemaPath)
 
-  const content = `// Auto-generated oleh \`npx dbfreeze generate\` — JANGAN diedit manual.
-// Sumber: ${path.relative(cwd, schemaPath)}
-// Jalankan ulang perintah ini tiap kali schema.prisma berubah.
+  const content = `// Auto-generated by \`npx dbfreeze generate\` — DO NOT edit manually.
+// Source: ${path.relative(cwd, schemaPath)}
+// Re-run this command every time schema.prisma changes.
 
 import type { TableConfig, DeferredColumns } from 'dbfreeze'
 
 export const tables: TableConfig[] = ${JSON.stringify(tables, null, 2)}
 
-// dependsOn = tabel induk (FK) yang harus diinsert lebih dulu; seed mengurutkan otomatis.
-// Kolom FK yang berada dalam circular reference (dideteksi otomatis lewat
-// analisis graf relasi antar model — lihat README bagian "Deteksi FK melingkar").
-// Cek lagi hasilnya; kolom di sini akan di-null-kan dulu saat insert, lalu
-// dipasang kembali setelah semua tabel selesai dimuat.
+// dependsOn = parent tables (FK) that must be inserted first; seed orders them automatically.
+// FK columns that are part of a circular reference (detected automatically through
+// graph analysis of the relations between models — see the README section "Circular FK detection").
+// Double-check the result; columns listed here are set to null first on insert, then
+// restored after all tables have been loaded.
 export const deferredColumns: DeferredColumns = ${JSON.stringify(deferredColumns, null, 2)}
 `
   fs.writeFileSync(outPath, content)
-  console.log(`✓ ${tables.length} tabel ditulis ke ${path.relative(cwd, outPath)}`)
-  for (const t of tables) console.log(`  - ${t.key} → ${t.file}.ndjson${t.dependsOn?.length ? ` (setelah: ${t.dependsOn.join(', ')})` : ''}`)
+  console.log(`✓ ${tables.length} tables written to ${path.relative(cwd, outPath)}`)
+  for (const t of tables) console.log(`  - ${t.key} → ${t.file}.ndjson${t.dependsOn?.length ? ` (after: ${t.dependsOn.join(', ')})` : ''}`)
 
   const deferredCount = Object.keys(deferredColumns).length
   if (deferredCount > 0) {
-    console.log(`\n🔁 ${deferredCount} tabel dengan kolom FK melingkar terdeteksi:`)
+    console.log(`\n🔁 ${deferredCount} tables with circular FK columns detected:`)
     for (const [table, cols] of Object.entries(deferredColumns)) {
       console.log(`  - ${table}: ${cols.join(', ')}`)
     }
   }
   if (warnings.length > 0) {
-    console.log(`\n⚠️  ${warnings.length} peringatan:`)
+    console.log(`\n⚠️  ${warnings.length} warnings:`)
     for (const w of warnings) console.log(`  - ${w}`)
   }
 
   const sensitive = detectSensitiveFields(schemaPath)
   if (sensitive.length > 0) {
-    console.log(`\n🕶️  ${sensitive.length} kolom terlihat sensitif (password/token/secret/email/phone):`)
+    console.log(`\n🕶️  ${sensitive.length} columns look sensitive (password/token/secret/email/phone):`)
     for (const f of sensitive) console.log(`  - ${f}`)
-    console.log('   Snapshot menyimpan data asli. Atur \`redact\` di dbfreeze.config.ts bila snapshot akan di-commit.')
+    console.log('   The snapshot stores real data. Do not commit it to a shared repository.')
   }
 }
 
 function loadDotEnv(cwd: string) {
-  // Node >= 20.12 punya loadEnvFile. Variabel yang sudah ada di environment tidak ditimpa.
   const load = (process as any).loadEnvFile as ((p: string) => void) | undefined
   if (!load) return
   for (const f of ['.env', '.env.local']) {
@@ -180,35 +178,20 @@ function loadDotEnv(cwd: string) {
       load(p)
       Object.assign(process.env, before)
     } catch {
-      /* .env tidak valid: biarkan config yang melaporkan DATABASE_URL kosong */
     }
   }
 }
 
 function detectSeedTarget() {
-  // target dari DATABASE_URL — diekstrak via core/guard (teruji, tidak membocorkan kredensial)
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { parseDatabaseUrl } = require('./core/guard')
   return parseDatabaseUrl(process.env.DATABASE_URL ?? '')
-}
-
-async function askYesNo(question: string, defaultYes = false): Promise<boolean> {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-  try {
-    const hint = defaultYes ? '[Y/n]' : '[y/N]'
-    const answer = (await rl.question(`${question} ${hint} `)).trim().toLowerCase()
-    if (answer === '') return defaultYes
-    return answer === 'y' || answer === 'yes'
-  } finally {
-    rl.close()
-  }
 }
 
 async function runInitCommand(cwd: string) {
   const { runInit } = await import('./init')
   const db = flagValue('--db', '')
   if (db && db !== 'postgres' && db !== 'mysql') {
-    console.error('❌ --db harus postgres atau mysql')
+    console.error('❌ --db must be postgres or mysql')
     process.exit(1)
   }
   try {
@@ -217,30 +200,13 @@ async function runInitCommand(cwd: string) {
       dialect: (db || undefined) as 'postgres' | 'mysql' | undefined,
       dataDir: flagValue('--dir', './data'),
       force: process.argv.includes('--force'),
-      agentDoc: !process.argv.includes('--no-agent-doc'),
       log: (l) => console.log(l),
     })
     for (const w of result.warnings) console.log(`⚠️  ${w}`)
-    console.log('\nLangkah berikutnya:')
-    console.log('  1. Pastikan DATABASE_URL benar (seed MENIMPA isi tabel di DB itu)')
+    console.log('\nNext steps:')
+    console.log('  1. Make sure DATABASE_URL is correct (seed OVERWRITES the table contents in that DB)')
     console.log('  2. npx dbfreeze export')
     console.log('  3. npx dbfreeze seed --dry-run')
-
-    // `dbfreeze init` interaktif: tawarkan export langsung (kecuali non-interaktif/--no-export)
-    if (!process.argv.includes('--no-export') && !process.env.CI && process.stdout.isTTY) {
-      if (await askYesNo('\nJalankan `npx dbfreeze export` sekarang?', true)) {
-        console.log('\nMenjalankan `npx dbfreeze export`…\n')
-        const { spawnSync } = await import('node:child_process')
-        const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx'
-        const child = spawnSync(npx, ['dbfreeze', 'export'], { stdio: 'inherit', cwd })
-        if (child.status === 0) {
-          console.log('\n✅ Export berhasil. Mau divalidasi juga?')
-          if (await askYesNo('Jalankan `npx dbfreeze seed --dry-run` sekarang?', true)) {
-            spawnSync(npx, ['dbfreeze', 'seed', '--dry-run'], { stdio: 'inherit', cwd })
-          }
-        }
-      }
-    }
   } catch (err) {
     console.error('❌', err instanceof Error ? err.message : err)
     process.exit(1)
@@ -252,7 +218,7 @@ async function runInfoCommand(cwd: string) {
   const config = await loadConfig(cwd)
   const adapter = config.adapter
   if (typeof adapter.introspect !== 'function') {
-    console.error('❌ Adapter tidak bisa membaca struktur DB (butuh createSqlAdapter atau adapter yang punya method introspect()).')
+    console.error('❌ The adapter cannot read the DB structure (it needs createSqlAdapter or an adapter that has an introspect() method).')
     process.exit(1)
   }
   try {
@@ -266,17 +232,16 @@ async function runInfoCommand(cwd: string) {
     const shown = tableNames.filter((n) => !only || only.has(n))
 
     console.log(`Engine   : ${schema.dialect}`)
-    console.log(`Exclude  : ${[...excluded].length ? [...excluded].join(', ') : '(tidak ada)'}`)
-    console.log(`Redact   : ${Object.keys(config.redact ?? {}).length ? Object.keys(config.redact ?? {}).join(', ') : '(tidak ada)'}`)
-    console.log(`Tabel    : ${shown.length}${only ? ` (dari ${tableNames.length})` : ''}`)
+    console.log(`Exclude  : ${[...excluded].length ? [...excluded].join(', ') : '(none)'}`)
+    console.log(`Tables   : ${shown.length}${only ? ` (of ${tableNames.length})` : ''}`)
 
     for (const name of shown) {
       const pk: string[] = (schema.tables as any)[name]?.primaryKey ?? []
       try {
         const rows = typeof adapter.count === 'function' ? await adapter.count(name) : '?'
-        console.log(`  - ${name}${pk.length ? ' [PK: ' + pk.join(', ') + ']' : ''} — ${rows} baris`)
+        console.log(`  - ${name}${pk.length ? ' [PK: ' + pk.join(', ') + ']' : ''} — ${rows} rows`)
       } catch {
-        console.log(`  - ${name}${pk.length ? ' [PK: ' + pk.join(', ') + ']' : ''} — (gagal membaca jumlah baris)`)
+        console.log(`  - ${name}${pk.length ? ' [PK: ' + pk.join(', ') + ']' : ''} — (failed to read row count)`)
       }
     }
   } finally {
@@ -292,7 +257,7 @@ async function runDoctorCommand(cwd: string) {
   let config: DbfreezeConfig | null = null
   try {
     config = await loadConfig(cwd)
-    add('config', true, 'dbfreeze.config.* ditemukan dan parse dengan benar')
+    add('config', true, 'dbfreeze.config.* found and parsed correctly')
   } catch (err) {
     add('config', false, err instanceof Error ? err.message : String(err))
   }
@@ -301,13 +266,13 @@ async function runDoctorCommand(cwd: string) {
     try {
       const { MIGRATION_TABLES } = await import('./core/resolve')
       if (typeof config.adapter.introspect !== 'function') {
-        add('introspect', false, 'adapter tidak punya method introspect() — pakai createSqlAdapter untuk diagnostic penuh')
+        add('introspect', false, 'the adapter has no introspect() method — use createSqlAdapter for a full diagnosis')
       } else {
         const schema = await config.adapter.introspect()
-        add('introspect', true, `dialect: ${schema.dialect}, ${Object.keys(schema.tables).length} tabel terbaca`)
+        add('introspect', true, `dialect: ${schema.dialect}, ${Object.keys(schema.tables).length} tables read`)
         const excluded = new Set(config.exclude ?? [])
         const missing = MIGRATION_TABLES.filter((t) => !schema.tables[t])
-        add('table_migrations', true, missing.length === MIGRATION_TABLES.length ? 'tidak perlu ditulis ulang' : 'ok')
+        add('table_migrations', true, missing.length === MIGRATION_TABLES.length ? 'no rewrite needed' : 'ok')
         if (excluded.size > 0) {
           add('exclude', true, [...excluded].join(', '))
         }
@@ -321,12 +286,12 @@ async function runDoctorCommand(cwd: string) {
       const probe = path.resolve(cwd, config.dataDir, `.dbfreeze-doctor-${process.pid}`)
       fs.writeFileSync(probe, 'ok')
       fs.unlinkSync(probe)
-      add('dataDir', true, `${config.dataDir} dapat ditulis`)
+      add('dataDir', true, `${config.dataDir} is writable`)
     } catch (err) {
       add('dataDir', false, err instanceof Error ? err.message : String(err))
     }
 
-    try { config.adapter.close?.() } catch { /* ignore */ }
+    try { config.adapter.close?.() } catch { }
   }
 
   for (const c of checks) {
@@ -338,7 +303,7 @@ async function runDoctorCommand(cwd: string) {
 
 async function main() {
   const command = process.argv[2]
-  if (command !== 'export' && command !== 'seed' && command !== 'generate' && command !== 'init' && command !== 'info' && command !== 'doctor') {
+  if (command !== 'export' && command !== 'seed' && command !== 'generate' && command !== 'init' && command !== 'info' && command !== 'doctor' && command !== 'push' && command !== 'reseal') {
     printUsage()
     process.exit(command ? 1 : 0)
   }
@@ -365,12 +330,11 @@ async function main() {
 
   loadDotEnv(process.cwd())
   const config = await loadConfig(process.cwd())
-  const { exportSnapshot, seedFromSnapshot } = await import('./index')
-  const { seedGuardBlock, formatTarget } = await import('./core/guard')
+  const { exportSnapshot, seedFromSnapshot, pushFromFiles, resealManifest } = await import('./index')
+  const { formatTarget } = await import('./core/guard')
 
-  // Cetak target SEBELUM menyentuh DB (tanpa kredensial) — sama seperti di composer
   const target = detectSeedTarget()
-  if (command === 'seed' && target) {
+  if ((command === 'seed' || command === 'push') && target) {
     console.log(`Target: ${formatTarget(target)}\n`)
   }
 
@@ -383,40 +347,35 @@ async function main() {
         dataDir: config.dataDir,
         exclude: config.exclude,
         deferredColumns: config.deferredColumns,
-        redact: config.redact,
-        redactSalt: config.redactSalt,
         batchSize: config.batchSize,
         only: only ? only.split(',').map((x) => x.trim()).filter(Boolean) : undefined,
         writeSchemaDoc: !process.argv.includes('--no-doc'),
+      })
+    } else if (command === 'reseal') {
+      const only = flagValue('--tables', '')
+      const res = resealManifest({
+        dataDir: config.dataDir,
+        files: only ? only.split(',').map((x) => x.trim()).filter(Boolean) : undefined,
+        log: (m) => console.log(m),
+      })
+      console.log(res.updated.length ? `\n✅ Manifest synced: ${res.updated.join(', ')}` : '\n✅ Manifest already matches the files.')
+    } else if (command === 'push') {
+      const onlyRaw = flagValue('--tables', '')
+      await pushFromFiles({
+        adapter: config.adapter,
+        tables: config.tables,
+        dataDir: config.dataDir,
+        exclude: config.exclude,
+        deferredColumns: config.deferredColumns,
+        batchSize: config.batchSize,
+        onlyTables: onlyRaw ? onlyRaw.split(',').map((x) => x.trim()).filter(Boolean) : undefined,
+        check: process.argv.includes('--check'),
+        force: process.argv.includes('--force'),
       })
     } else {
       const dryRun = process.argv.includes('--dry-run')
       const onlyRaw = flagValue('--tables', '')
       const onlyTables = onlyRaw ? onlyRaw.split(',').map((x) => x.trim()).filter(Boolean) : undefined
-      // P0 — production guard: blok seed ke DB yang namanya terlihat produksi
-      if (target) {
-        const block = seedGuardBlock({
-          host: target.host,
-          database: target.database,
-          dryRun,
-          overrideProdGuard: process.argv.includes('--i-know-this-overwrites-prod'),
-        })
-        if (block) {
-          console.error('❌ ' + block)
-          process.exit(1)
-        }
-      }
-      // P0 — konfirmasi sebelum seed: readline di stdin (TTY, atau pipe 'y'/'n').
-      // Dilewati hanya kalau --yes atau CI (untuk pipeline yang sengaja non-interaktif).
-      // EOF/stdin kosong = jawaban N → batal.
-      if (!dryRun && !process.env.CI && !process.argv.includes('--yes')) {
-        const dest = target ? formatTarget(target) : '(tidak terdeteksi dari DATABASE_URL)'
-        console.log(`PERINGATAN: ini akan MENGHAPUS dan menimpa isi tabel di: ${dest}`)
-        if (!(await askYesNo('Lanjutkan?'))) {
-          console.log('Dibatalkan. Tidak ada yang berubah.')
-          process.exit(0)
-        }
-      }
       await seedFromSnapshot({
         adapter: config.adapter,
         tables: config.tables,
@@ -432,9 +391,8 @@ async function main() {
 }
 
 main().catch((err) => {
-  // Semua error dbfreeze ditulis untuk memuat petunjuk apa yang harus dilakukan.
   console.error('\n❌ ' + (err instanceof Error ? err.message : String(err)))
   if (process.env.DBFREEZE_DEBUG && err instanceof Error) console.error(err.stack)
-  else console.error('   (set DBFREEZE_DEBUG=1 untuk stack trace)')
+  else console.error('   (set DBFREEZE_DEBUG=1 for the stack trace)')
   process.exit(1)
 })

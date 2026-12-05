@@ -1,16 +1,10 @@
 import type { TableConfig } from '../types'
 
-/**
- * Stable topological sort: parents (tables others depend on) first.
- * Tables keep their original relative order whenever the dependencies allow it.
- * Dependencies on tables that are not in the list are ignored here — the database
- * will complain loudly if such a parent is really missing.
- */
 export function orderTables(tables: TableConfig[]): TableConfig[] {
   const files = new Set(tables.map((t) => t.file))
   if (files.size !== tables.length) {
     const dup = tables.map((t) => t.file).find((f, i, arr) => arr.indexOf(f) !== i)
-    throw new Error(`Nama file tabel ganda di config: "${dup}"`)
+    throw new Error(`Duplicate table file name in config: "${dup}"`)
   }
 
   const remaining = [...tables]
@@ -24,8 +18,8 @@ export function orderTables(tables: TableConfig[]): TableConfig[] {
     if (idx === -1) {
       const stuck = remaining.map((t) => t.file).join(', ')
       throw new Error(
-        `Urutan insert tidak bisa dihitung: ada circular FK yang wajib diisi (NOT NULL) di antara tabel: ${stuck}. ` +
-          'Jadikan salah satu kolom FK-nya optional, lalu jalankan ulang `npx dbfreeze generate`.',
+        `Cannot compute insert order: there is a circular FK with required (NOT NULL) columns among these tables: ${stuck}. ` +
+          'Make one of the FK columns optional, then re-run `npx dbfreeze generate`.',
       )
     }
     const [next] = remaining.splice(idx, 1)

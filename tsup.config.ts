@@ -2,7 +2,6 @@ import { defineConfig } from 'tsup'
 
 export default defineConfig([
   {
-    // Library: dual package (ESM + CJS + types)
     entry: { index: 'src/index.ts' },
     format: ['esm', 'cjs'],
     dts: true,
@@ -13,7 +12,6 @@ export default defineConfig([
     splitting: false,
   },
   {
-    // CLI: CommonJS so it can `require()` the user's config and register tsx
     entry: { cli: 'src/cli.ts' },
     format: ['cjs'],
     target: 'node18',

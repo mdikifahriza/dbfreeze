@@ -5,7 +5,6 @@ type Raw = Record<string, unknown>
 const str = (v: unknown): string => (Buffer.isBuffer(v) ? v.toString('utf8') : String(v ?? ''))
 const yes = (v: unknown): boolean => str(v).toUpperCase() === 'YES'
 
-/** Postgres arrays come back as a JS array (text[]) or, on some drivers, as the literal `{a,b}`. */
 function list(v: unknown): string[] {
   if (Array.isArray(v)) return v.map(str)
   const s = str(v)
@@ -19,7 +18,6 @@ function list(v: unknown): string[] {
   return s ? [s] : []
 }
 
-/** Postgres `information_schema.columns.data_type` / `udt_name` -> canonical type. */
 export function postgresType(dataType: string, udt: string): CanonicalType {
   switch (dataType) {
     case 'smallint':
@@ -30,10 +28,8 @@ export function postgresType(dataType: string, udt: string): CanonicalType {
     case 'numeric':
       return 'decimal'
     case 'money':
-      // Read as ::numeric so the sign and digits survive (no currency symbols in the snapshot).
       return 'decimal'
     case 'interval':
-      // Driver parses to an object; read q::text instead and store the literal (re-insert coerces).
       return 'text'
     case 'real':
     case 'double precision':
@@ -68,20 +64,14 @@ export function postgresType(dataType: string, udt: string): CanonicalType {
     case 'bit varying':
       return 'bit'
     case 'ARRAY':
-      // Stored as the array_out literal text (e.g. "{1,2,3}"); array_in accepts it back exactly.
       return 'array'
     case 'USER-DEFINED':
       return udt === 'citext' ? 'text' : 'enum'
     default:
-      return 'unsupported' // arrays, interval, inet, tsvector, geometry, money, ...
+      return 'unsupported'
   }
 }
 
-/** MySQL `COLUMN_TYPE` / `DATA_TYPE` -> canonical type. `tinyint(1)` is MySQL's boolean. */
-/**
- * MySQL reports `EXTRA = 'DEFAULT_GENERATED'` for columns whose DEFAULT is CURRENT_TIMESTAMP,
- * which must NOT be skipped. Only real generated/computed columns are.
- */
 export function isGeneratedExtra(extra: string): boolean {
   return /GENERATED|PERSISTENT|VIRTUAL|STORED/i.test(extra.replace(/DEFAULT_GENERATED/gi, ''))
 }
@@ -114,7 +104,6 @@ export function mysqlType(dataType: string, columnType: string): CanonicalType {
     case 'enum':
       return 'enum'
     case 'bit':
-      // mysql2 hands us the raw bytes (e.g. 0xAA); we store them as a binary string of '0'/'1'.
       return 'bit'
     case 'datetime':
     case 'timestamp':
@@ -133,7 +122,7 @@ export function mysqlType(dataType: string, columnType: string): CanonicalType {
     case 'longblob':
       return 'bytes'
     default:
-      return 'unsupported' // bit, geometry, ...
+      return 'unsupported'
   }
 }
 
@@ -237,7 +226,6 @@ async function introspectMysql(c: SqlClient): Promise<DbSchema> {
     WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL
     ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION`)
 
-  // MySQL returns one row per FK column: group them back into one FK per constraint.
   const grouped = new Map<string, { table: string; columns: string[]; refTable: string; refColumns: string[] }>()
   for (const r of fkRows as Raw[]) {
     const id = `${str(r.table_name)}\u0000${str(r.name)}`
@@ -265,7 +253,6 @@ async function introspectMysql(c: SqlClient): Promise<DbSchema> {
   )
 }
 
-/** Read tables, columns, PK and FK of the active schema/database. */
 export function introspectSchema(c: SqlClient): Promise<DbSchema> {
   return c.dialect === 'postgres' ? introspectPostgres(c) : introspectMysql(c)
 }
