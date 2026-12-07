@@ -58,8 +58,12 @@ export function runPrisma(p: Paths, args: string[], capture = false) {
   return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
 }
 
+export function findPrismaConfig(p: Paths): string | null {
+  return CONFIG_FILES.map((f) => join(p.cwd, f)).find((f) => existsSync(f)) ?? null
+}
+
 export async function readDatabaseUrl(p: Paths): Promise<string> {
-  const file = CONFIG_FILES.map((f) => join(p.cwd, f)).find((f) => existsSync(f))
+  const file = findPrismaConfig(p)
   if (!file) throw new Error('prisma.config.* not found at the project root')
   const mod = await import(pathToFileURL(file).href)
   const url = mod.default?.datasource?.url
@@ -108,26 +112,35 @@ export interface Client {
   provider: Provider
 }
 
-export async function openClient(p: Paths, schema: Schema, url: string): Promise<Client> {
+export function clientEntry(p: Paths, schema: Schema): string {
   const g = schema.generator
   if (!g) throw new Error('schema.prisma must have a generator with provider = "prisma-client"')
   if (!g.output) throw new Error('generator "prisma-client" must have output set to a string literal')
-  const entry = resolve(dirname(p.schema), g.output, `client.${g.ext}`)
+  return resolve(dirname(p.schema), g.output, `client.${g.ext}`)
+}
+
+export async function openClient(p: Paths, schema: Schema, url: string): Promise<Client> {
+  const entry = clientEntry(p, schema)
   if (!existsSync(entry)) throw new Error(`${entry} does not exist. Run \`npx prisma generate\``)
   const adapter = await createAdapter(p, schema.provider, url)
   const mod: any = await import(pathToFileURL(entry).href)
   return { prisma: new mod.PrismaClient({ adapter }), Prisma: mod.Prisma, provider: schema.provider }
 }
 
-export function assertStructureMatches(p: Paths): void {
+export function structureStatus(p: Paths): { match: boolean; error?: string } {
   const r = runPrisma(
     p,
     ['migrate', 'diff', '--from-config-datasource', '--to-schema', SCHEMA_REL, '--exit-code'],
     true,
   )
-  if (r.status === 0) return
-  if (r.status === 2) {
-    throw new Error('Database structure differs from schema.prisma. Run `dbfreeze push` first.')
-  }
-  throw new Error(`prisma migrate diff failed:\n${r.stderr || r.stdout}`)
+  if (r.status === 0) return { match: true }
+  if (r.status === 2) return { match: false }
+  return { match: false, error: `prisma migrate diff failed:\n${r.stderr || r.stdout}` }
+}
+
+export function assertStructureMatches(p: Paths): void {
+  const s = structureStatus(p)
+  if (s.match) return
+  if (s.error) throw new Error(s.error)
+  throw new Error('Database structure differs from schema.prisma. Run `dbfreeze push` first.')
 }

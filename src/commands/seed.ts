@@ -9,15 +9,19 @@ import { type Model, activeModels, keyWhere, loadSchema, lowerFirst, scalarField
 
 const MAX_ERRORS = 25
 
-async function validateFile(m: Model, file: string, errors: string[]): Promise<void> {
+class DryRunRollback extends Error {}
+
+async function validateFile(m: Model, file: string, errors: string[]): Promise<number> {
   if (!existsSync(file)) {
     errors.push(`${m.name}: file ${m.name}.ndjson does not exist`)
-    return
+    return 0
   }
   const fields = scalarFields(m)
   const known = new Set(fields.map((f) => f.name))
   const seen = new Set<string>()
+  let count = 0
   for await (const { row, line } of readNdjson(file)) {
+    count++
     for (const k of Object.keys(row)) {
       if (!known.has(k)) errors.push(`${m.name}:${line} unknown column "${k}"`)
     }
@@ -35,15 +39,25 @@ async function validateFile(m: Model, file: string, errors: string[]): Promise<v
       if (seen.has(k)) errors.push(`${m.name}:${line} duplicate key ${k}`)
       else seen.add(k)
     }
-    if (errors.length >= MAX_ERRORS) return
+    if (errors.length >= MAX_ERRORS) return count
   }
+  return count
 }
 
 const quote = (s: string) => `"${s.replace(/"/g, '""')}"`
 const lit = (s: string) => `'${s.replace(/'/g, "''")}'`
 
-export async function seedCommand(flags: { yes: boolean; tables: string | null }): Promise<void> {
-  if (!flags.yes) throw new Error('seed clears table contents in the target database. Pass --yes')
+export async function seedCommand(flags: {
+  yes: boolean
+  tables: string | null
+  check: boolean
+  dryRun: boolean
+}): Promise<void> {
+  if (flags.check && flags.dryRun) throw new Error('Specify only one of --check or --dry-run')
+  if (!flags.check && !flags.dryRun && !flags.yes) {
+    throw new Error('seed clears table contents in the target database. Pass --yes')
+  }
+
   const p = paths()
   const cfg = readConfig(p)
   const schema = loadSchema(p)
@@ -67,11 +81,24 @@ export async function seedCommand(flags: { yes: boolean; tables: string | null }
   const file = (n: string) => join(p.data, `${n}.ndjson`)
 
   const errors: string[] = []
+  const plannedCounts = new Map<string, number>()
   for (const n of order) {
-    await validateFile(byName.get(n)!, file(n), errors)
+    plannedCounts.set(n, await validateFile(byName.get(n)!, file(n), errors))
     if (errors.length >= MAX_ERRORS) break
   }
   if (errors.length > 0) throw new Error(`Invalid ndjson:\n${errors.join('\n')}`)
+
+  if (flags.check) {
+    console.log('Seed check (offline validation only; database was not touched):')
+    console.log('Insert order:')
+    for (const n of order) {
+      const def = pl.deferred.get(n)
+      const note = def && def.size > 0 ? ` (deferred: ${[...def].join(', ')})` : ''
+      console.log(`  ${n}: ${plannedCounts.get(n)} row(s)${note}`)
+    }
+    console.log('All ndjson files are valid.')
+    return
+  }
 
   const url = await readDatabaseUrl(p)
   console.log(`Target: ${describeTarget(url)}`)
@@ -127,7 +154,7 @@ export async function seedCommand(flags: { yes: boolean; tables: string | null }
           if (c !== counts.get(n)) throw new Error(`${n}: row count ${c} does not match ndjson (${counts.get(n)})`)
         }
 
-        if (provider === 'postgresql') {
+        if (!flags.dryRun && provider === 'postgresql') {
           for (const n of order) {
             const m = byName.get(n)!
             for (const f of scalarFields(m)) {
@@ -143,9 +170,16 @@ export async function seedCommand(flags: { yes: boolean; tables: string | null }
         }
 
         for (const n of order) console.log(`${n}: ${counts.get(n)} row(s)`)
+        if (flags.dryRun) throw new DryRunRollback()
       },
       { timeout: 3_600_000, maxWait: 60_000 },
     )
+  } catch (err) {
+    if (err instanceof DryRunRollback) {
+      console.log('Dry run completed — transaction rolled back, database was not modified.')
+      return
+    }
+    throw err
   } finally {
     await prisma.$disconnect()
   }

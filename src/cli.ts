@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { checkoutCommand, commitCommand, logCommand, rmCommand } from './commands/history'
 import { diffCommand } from './commands/diff'
 import { exportCommand } from './commands/export'
+import { infoCommand } from './commands/info'
 import { initCommand } from './commands/init'
 import { migrateCommand } from './commands/migrate'
 import { purgeCommand } from './commands/purge'
@@ -25,7 +26,8 @@ const INTRO = `dbfreeze v${VERSION} — database snapshot CLI for Prisma 7.10.1
 const HELP = `dbfreeze v${VERSION} — database snapshots for Prisma 7.10.1
 
   dbfreeze init [--yes]                 create config, install adapter, update .gitignore
-  dbfreeze export                       write all tables to ndjson
+  dbfreeze info [--tables a,b]          check setup, DB connection, and table row counts
+  dbfreeze export [--tables a,b]        write all or selected tables to ndjson
   dbfreeze commit -m <name>             save data + schema + migrations to history
   dbfreeze log                          list commits
   dbfreeze rm <name...> [-y|--yes]      remove specific commit(s) from history
@@ -36,6 +38,8 @@ const HELP = `dbfreeze v${VERSION} — database snapshots for Prisma 7.10.1
   dbfreeze migrate -m <name>            prisma migrate dev --create-only + adjust ndjson
   dbfreeze push [--reset --yes]         sync database STRUCTURE (migrate deploy / migrate reset)
   dbfreeze seed --yes [--tables a,b]    empty tables, then load DATA from ndjson
+  dbfreeze seed --check [--tables a,b]  validate ndjson and print insert order (no DB)
+  dbfreeze seed --dry-run [--tables ..] run seed in a DB transaction, then roll back
   dbfreeze reset [-y|--yes]             empty data/ and restore config.json to defaults (library stays)
   dbfreeze purge [-y|--yes]             remove prisma/dbfreeze/ and its .gitignore line (y/n confirmation)
   dbfreeze version [-v|--version]       show dbfreeze version
@@ -43,7 +47,7 @@ const HELP = `dbfreeze v${VERSION} — database snapshots for Prisma 7.10.1
   Note: This project is for personal use. The developer (mdikifahriza) is not responsible for any losses arising from the use of dbfreeze.
 `
 
-const BOOLEAN = new Set(['yes', 'reset', 'force', 'stat', 'schema', 'data', 'help', 'older', 'version'])
+const BOOLEAN = new Set(['yes', 'reset', 'force', 'stat', 'schema', 'data', 'help', 'older', 'version', 'check', 'dry-run'])
 const SHORT: Record<string, string> = { m: 'm', y: 'yes', h: 'help', b: 'before', o: 'older', v: 'version' }
 
 function parse(argv: string[]) {
@@ -87,8 +91,10 @@ async function main(): Promise<void> {
   switch (cmd) {
     case 'init':
       return initCommand({ yes: bool('yes') })
+    case 'info':
+      return infoCommand({ tables: str('tables') })
     case 'export':
-      return exportCommand()
+      return exportCommand({ tables: str('tables') })
     case 'commit':
       return commitCommand(str('m') ?? undefined)
     case 'log':
@@ -107,7 +113,7 @@ async function main(): Promise<void> {
     case 'push':
       return pushCommand({ reset: bool('reset'), yes: bool('yes') })
     case 'seed':
-      return seedCommand({ yes: bool('yes'), tables: str('tables') })
+      return seedCommand({ yes: bool('yes'), tables: str('tables'), check: bool('check'), dryRun: bool('dry-run') })
     case 'reset':
       return resetCommand({ yes: bool('yes') })
     case 'purge':

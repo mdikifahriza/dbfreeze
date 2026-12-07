@@ -41,7 +41,7 @@ async function decompressFile(src: string, dest: string): Promise<void> {
   await pipeline(createReadStream(src), createGunzip(), createWriteStream(dest))
 }
 
-function dirSize(dir: string): number {
+export function dirSize(dir: string): number {
   if (!existsSync(dir)) return 0
   let total = 0
   for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -51,7 +51,7 @@ function dirSize(dir: string): number {
   return total
 }
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
