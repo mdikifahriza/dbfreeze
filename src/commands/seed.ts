@@ -1,24 +1,87 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { decodeRow } from '../codec'
 import { readNdjson } from '../lib/ndjson'
 import { plan } from '../order'
 import { paths } from '../paths'
 import { assertStructureMatches, describeTarget, openClient, readConfig, readDatabaseUrl } from '../runtime'
-import { type Model, activeModels, keyWhere, loadSchema, lowerFirst, scalarFields } from '../schema'
+import { type Field, type Key, type Model, type Schema, activeModels, keyWhere, loadSchema, lowerFirst, parseSchema, scalarFields } from '../schema'
 
 const MAX_ERRORS = 25
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
 class DryRunRollback extends Error {}
 
-async function validateFile(m: Model, file: string, errors: string[]): Promise<number> {
+function validateScalar(m: Model, f: Field, v: unknown, line: number, schema: Schema, errors: string[]): void {
+  if (f.kind === 'enum') {
+    if (typeof v !== 'string' || !schema.enums.get(f.type)?.has(v)) {
+      errors.push(`${m.name}:${line} column "${f.name}" has value "${String(v)}", which is not in enum ${f.type}`)
+    }
+    return
+  }
+  switch (f.type) {
+    case 'String':
+      if (typeof v !== 'string') errors.push(`${m.name}:${line} column "${f.name}" must be a String`)
+      else if (schema.provider === 'postgresql' && v.includes('\0')) {
+        errors.push(`${m.name}:${line} column "${f.name}" contains a null byte (\\u0000), which PostgreSQL rejects`)
+      }
+      return
+    case 'Boolean':
+      if (typeof v !== 'boolean') errors.push(`${m.name}:${line} column "${f.name}" must be a Boolean`)
+      return
+    case 'Int':
+      if (typeof v !== 'number' || !Number.isInteger(v)) errors.push(`${m.name}:${line} column "${f.name}" must be an Int`)
+      return
+    case 'Float':
+      if (typeof v !== 'number' || !Number.isFinite(v)) errors.push(`${m.name}:${line} column "${f.name}" must be a finite Float`)
+      return
+    case 'BigInt':
+      if (!((typeof v === 'string' && /^-?\d+$/.test(v)) || (typeof v === 'number' && Number.isInteger(v)))) {
+        errors.push(`${m.name}:${line} column "${f.name}" must be a BigInt string/integer`)
+      }
+      return
+    case 'Decimal':
+      if (!((typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v)) || (typeof v === 'number' && Number.isFinite(v)))) {
+        errors.push(`${m.name}:${line} column "${f.name}" must be a Decimal string/number`)
+      }
+      return
+    case 'DateTime':
+      if (typeof v !== 'string' || Number.isNaN(Date.parse(v))) {
+        errors.push(`${m.name}:${line} column "${f.name}" must be an ISO DateTime string`)
+      }
+      return
+    case 'Bytes':
+      if (typeof v !== 'string' || !BASE64.test(v)) {
+        errors.push(`${m.name}:${line} column "${f.name}" must be a valid base64 Bytes string`)
+      }
+      return
+    case 'Json':
+      if (schema.provider === 'postgresql' && JSON.stringify(v).includes('\\u0000')) {
+        errors.push(`${m.name}:${line} column "${f.name}" contains a null byte (\\u0000), which PostgreSQL rejects`)
+      }
+      return
+  }
+}
+
+async function validateFile(m: Model, file: string, schema: Schema, errors: string[]): Promise<number> {
   if (!existsSync(file)) {
     errors.push(`${m.name}: file ${m.name}.ndjson does not exist`)
     return 0
   }
   const fields = scalarFields(m)
   const known = new Set(fields.map((f) => f.name))
-  const seen = new Set<string>()
+
+  const keysToCheck: Key[] = []
+  const keySig = new Set<string>()
+  for (const k of [...(m.key ? [m.key] : []), ...m.uniqueKeys]) {
+    const sig = k.fields.join(',')
+    if (!keySig.has(sig)) {
+      keySig.add(sig)
+      keysToCheck.push(k)
+    }
+  }
+  const trackers = keysToCheck.map((key) => ({ key, seen: new Set<string>() }))
+
   let count = 0
   for await (const { row, line } of readNdjson(file)) {
     count++
@@ -27,21 +90,50 @@ async function validateFile(m: Model, file: string, errors: string[]): Promise<n
     }
     for (const f of fields) {
       const v = row[f.name]
-      if (v !== null && v !== undefined) continue
-      const absent = v === undefined
-      const hasDefault = f.default !== null || f.updatedAt
-      if (!f.optional && !f.isList && !(absent && hasDefault)) {
-        errors.push(`${m.name}:${line} required column "${f.name}" is empty`)
+      if (v === null || v === undefined) {
+        const absent = v === undefined
+        const hasDefault = f.default !== null || f.updatedAt
+        if (!f.optional && !f.isList && !(absent && hasDefault)) {
+          errors.push(`${m.name}:${line} required column "${f.name}" is empty`)
+        }
+        continue
+      }
+      if (f.isList) {
+        if (!Array.isArray(v)) errors.push(`${m.name}:${line} column "${f.name}" must be an array`)
+        else for (const item of v) validateScalar(m, f, item, line, schema, errors)
+      } else {
+        validateScalar(m, f, v, line, schema, errors)
       }
     }
-    if (m.key) {
-      const k = JSON.stringify(m.key.fields.map((f) => row[f]))
-      if (seen.has(k)) errors.push(`${m.name}:${line} duplicate key ${k}`)
-      else seen.add(k)
+    for (const t of trackers) {
+      if (t.key.fields.some((f) => row[f] === null || row[f] === undefined)) continue
+      const k = JSON.stringify(t.key.fields.map((f) => row[f]))
+      if (t.seen.has(k)) errors.push(`${m.name}:${line} duplicate key (${t.key.fields.join(',')}): ${k}`)
+      else t.seen.add(k)
     }
     if (errors.length >= MAX_ERRORS) return count
   }
   return count
+}
+
+function warnCrossDb(baselinePath: string, schema: Schema): void {
+  if (!existsSync(baselinePath)) return
+  let baseline: Schema
+  try {
+    baseline = parseSchema(readFileSync(baselinePath, 'utf8'))
+  } catch {
+    return
+  }
+  if (baseline.provider === schema.provider) return
+  console.warn(`Warning: snapshot was exported from "${baseline.provider}", while target schema uses "${schema.provider}".`)
+  if (schema.provider === 'postgresql') {
+    console.warn('  Check for case-sensitive foreign keys and recreate prisma/migrations/ for postgresql if needed.')
+  } else if (schema.provider === 'mysql') {
+    console.warn('  Check for case-insensitive @unique conflicts and unsupported scalar arrays.')
+  } else {
+    console.warn('  Check for unsupported scalar arrays and SQLite dialect differences.')
+  }
+  console.warn('  Tip: run "dbfreeze seed --dry-run" first to verify DB constraints in a rolled-back transaction.')
 }
 
 const quote = (s: string) => `"${s.replace(/"/g, '""')}"`
@@ -65,6 +157,8 @@ export async function seedCommand(flags: {
   const pl = plan(models, schema.models)
   const byName = new Map(models.map((m) => [m.name, m]))
 
+  warnCrossDb(p.baseline, schema)
+
   let selected = new Set(pl.order)
   if (flags.tables) {
     selected = new Set(flags.tables.split(',').map((s) => s.trim()).filter(Boolean))
@@ -78,12 +172,28 @@ export async function seedCommand(flags: {
     }
   }
   const order = pl.order.filter((n) => selected.has(n))
-  const file = (n: string) => join(p.data, `${n}.ndjson`)
 
+  for (const other of schema.models.values()) {
+    if (byName.has(other.name)) continue
+    for (const f of other.fields) {
+      if (f.kind === 'relation' && f.relation && f.relation.fields.length > 0 && selected.has(f.type)) {
+        console.warn(`Warning: excluded model "${other.name}" references "${f.type}"; deleteMany may fail if "${other.name}" has rows in the database.`)
+      }
+    }
+  }
+
+  for (const n of order) {
+    const def = pl.deferred.get(n)
+    if (def && def.size > 0 && !byName.get(n)!.key) {
+      throw new Error(`Model ${n} has deferred FK column(s) (${[...def].join(', ')}) and requires an @id or @unique to be seeded.`)
+    }
+  }
+
+  const file = (n: string) => join(p.data, `${n}.ndjson`)
   const errors: string[] = []
   const plannedCounts = new Map<string, number>()
   for (const n of order) {
-    plannedCounts.set(n, await validateFile(byName.get(n)!, file(n), errors))
+    plannedCounts.set(n, await validateFile(byName.get(n)!, file(n), schema, errors))
     if (errors.length >= MAX_ERRORS) break
   }
   if (errors.length > 0) throw new Error(`Invalid ndjson:\n${errors.join('\n')}`)
@@ -105,6 +215,7 @@ export async function seedCommand(flags: {
   assertStructureMatches(p)
 
   const { prisma, Prisma, provider } = await openClient(p, schema, url)
+  const paramLimit = provider === 'sqlite' ? 900 : 30000
   try {
     await prisma.$transaction(
       async (tx: any) => {
@@ -123,7 +234,7 @@ export async function seedCommand(flags: {
         for (const n of order) {
           const m = byName.get(n)!
           const cols = pl.deferred.get(n) ?? new Set<string>()
-          const size = Math.max(1, Math.min(1000, Math.floor(30000 / Math.max(1, scalarFields(m).length))))
+          const size = Math.max(1, Math.min(1000, Math.floor(paramLimit / Math.max(1, scalarFields(m).length))))
           let batch: Record<string, unknown>[] = []
           let total = 0
           const flush = async () => {

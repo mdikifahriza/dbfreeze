@@ -62,7 +62,23 @@ export function findPrismaConfig(p: Paths): string | null {
   return CONFIG_FILES.map((f) => join(p.cwd, f)).find((f) => existsSync(f)) ?? null
 }
 
+function loadDotEnv(cwd: string): void {
+  const load = (process as any).loadEnvFile as ((file: string) => void) | undefined
+  if (!load) return
+  for (const name of ['.env', '.env.local']) {
+    const file = join(cwd, name)
+    if (!existsSync(file)) continue
+    const saved = { ...process.env }
+    try {
+      load(file)
+      Object.assign(process.env, saved)
+    } catch {
+    }
+  }
+}
+
 export async function readDatabaseUrl(p: Paths): Promise<string> {
+  loadDotEnv(p.cwd)
   const file = findPrismaConfig(p)
   if (!file) throw new Error('prisma.config.* not found at the project root')
   const mod = await import(pathToFileURL(file).href)
@@ -94,6 +110,9 @@ async function createAdapter(p: Paths, provider: Provider, url: string): Promise
   if (provider === 'postgresql') return new mod.PrismaPg({ connectionString: url })
   if (provider === 'mysql') {
     const u = new URL(url)
+    if (u.search) {
+      console.warn(`Warning: MySQL URL query parameters (${u.search}) are not forwarded to @prisma/adapter-mariadb.`)
+    }
     return new mod.PrismaMariaDb({
       host: u.hostname,
       port: Number(u.port || 3306),

@@ -33,6 +33,7 @@ export interface Model {
   table: string
   fields: Field[]
   key: Key | null
+  uniqueKeys: Key[]
 }
 
 export interface Generator {
@@ -43,6 +44,7 @@ export interface Generator {
 export interface Schema {
   provider: Provider
   generator: Generator | null
+  enums: Map<string, Set<string>>
   models: Map<string, Model>
 }
 
@@ -71,6 +73,28 @@ function stripComment(line: string): string {
     else if (!q && c === '/' && line[i + 1] === '/') return line.slice(0, i)
   }
   return line
+}
+
+function delimiterDelta(text: string): { paren: number; bracket: number } {
+  let paren = 0
+  let bracket = 0
+  let q = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c === '\\' && q) {
+      i++
+      continue
+    }
+    if (c === '"') {
+      q = !q
+    } else if (!q) {
+      if (c === '(') paren++
+      else if (c === ')') paren--
+      else if (c === '[') bracket++
+      else if (c === ']') bracket--
+    }
+  }
+  return { paren, bracket }
 }
 
 function attr(text: string, token: string): string | null {
@@ -133,16 +157,43 @@ interface Block {
 function blocks(text: string): Block[] {
   const out: Block[] = []
   let cur: Block | null = null
+  let pending = ''
+  let parenDepth = 0
+  let bracketDepth = 0
+
   for (const raw of text.split(/\r?\n/)) {
     const line = stripComment(raw).trim()
     if (!cur) {
       const m = /^(model|view|enum|type|datasource|generator)\s+(\w+)\s*\{\s*$/.exec(line)
-      if (m) cur = { kind: m[1], name: m[2], lines: [] }
-    } else if (line === '}') {
+      if (m) {
+        cur = { kind: m[1], name: m[2], lines: [] }
+        pending = ''
+        parenDepth = 0
+        bracketDepth = 0
+      }
+      continue
+    }
+
+    if (line === '}' && parenDepth <= 0 && bracketDepth <= 0) {
+      if (pending) cur.lines.push(pending)
       out.push(cur)
       cur = null
-    } else if (line) {
-      cur.lines.push(line)
+      pending = ''
+      parenDepth = 0
+      bracketDepth = 0
+      continue
+    }
+
+    if (!line) continue
+    pending = pending ? `${pending} ${line}` : line
+    const d = delimiterDelta(line)
+    parenDepth += d.paren
+    bracketDepth += d.bracket
+    if (parenDepth <= 0 && bracketDepth <= 0) {
+      cur.lines.push(pending)
+      pending = ''
+      parenDepth = 0
+      bracketDepth = 0
     }
   }
   return out
@@ -171,7 +222,17 @@ export function parseSchema(text: string): Schema {
     }
   }
 
-  const enums = new Set(all.filter((b) => b.kind === 'enum').map((b) => b.name))
+  const enums = new Map<string, Set<string>>()
+  for (const b of all.filter((x) => x.kind === 'enum')) {
+    const members = new Set<string>()
+    for (const line of b.lines) {
+      if (line.startsWith('@@')) continue
+      const m = /^([A-Za-z_]\w*)\b/.exec(line)
+      if (m) members.add(m[1])
+    }
+    enums.set(b.name, members)
+  }
+
   const modelBlocks = all.filter((b) => b.kind === 'model')
   const modelNames = new Set(modelBlocks.map((b) => b.name))
 
@@ -180,9 +241,8 @@ export function parseSchema(text: string): Schema {
     const fields: Field[] = []
     let table = b.name
     let blockId: Key | null = null
-    let blockUnique: Key | null = null
     let fieldId: string | null = null
-    let fieldUnique: string | null = null
+    const uniqueKeys: Key[] = []
 
     for (const line of b.lines) {
       if (line.startsWith('@@')) {
@@ -194,9 +254,9 @@ export function parseSchema(text: string): Schema {
           if (m) blockId = { fields: list(m[1]), name: str(/name:\s*("(?:[^"\\]|\\.)*")/.exec(id)?.[1] ?? null) }
         }
         const uq = attr(line, '@@unique')
-        if (uq !== null && !blockUnique) {
+        if (uq !== null) {
           const m = /^\s*\[([^\]]*)\]/.exec(uq)
-          if (m) blockUnique = { fields: list(m[1]), name: str(/name:\s*("(?:[^"\\]|\\.)*")/.exec(uq)?.[1] ?? null) }
+          if (m) uniqueKeys.push({ fields: list(m[1]), name: str(/name:\s*("(?:[^"\\]|\\.)*")/.exec(uq)?.[1] ?? null) })
         }
         continue
       }
@@ -222,7 +282,7 @@ export function parseSchema(text: string): Schema {
       }
 
       if (attr(rest, '@id') !== null) fieldId = name
-      if (attr(rest, '@unique') !== null && !fieldUnique) fieldUnique = name
+      if (attr(rest, '@unique') !== null) uniqueKeys.push({ fields: [name], name: null })
       const def = attr(rest, '@default')
 
       fields.push({
@@ -241,13 +301,12 @@ export function parseSchema(text: string): Schema {
     let key: Key | null = null
     if (fieldId) key = { fields: [fieldId], name: null }
     else if (blockId) key = blockId
-    else if (fieldUnique) key = { fields: [fieldUnique], name: null }
-    else if (blockUnique) key = blockUnique
+    else if (uniqueKeys.length > 0) key = uniqueKeys[0]
 
-    models.set(b.name, { name: b.name, table, fields, key })
+    models.set(b.name, { name: b.name, table, fields, key, uniqueKeys })
   }
 
-  return { provider: provider as Provider, generator, models }
+  return { provider: provider as Provider, generator, enums, models }
 }
 
 export function keyWhere(m: Model, data: Record<string, unknown>): Record<string, unknown> {

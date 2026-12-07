@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   copyFileSync,
   cpSync,
@@ -24,6 +25,7 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 interface Meta {
   name: string
   createdAt: string
+  files?: Record<string, string>
 }
 
 async function ask(question: string): Promise<string> {
@@ -31,6 +33,12 @@ async function ask(question: string): Promise<string> {
   const answer = await rl.question(question)
   rl.close()
   return answer.trim().toLowerCase()
+}
+
+async function fileSha256(file: string): Promise<string> {
+  const hash = createHash('sha256')
+  await pipeline(createReadStream(file), hash)
+  return hash.digest('hex')
 }
 
 async function compressFile(src: string, dest: string): Promise<void> {
@@ -88,18 +96,24 @@ export async function commitCommand(name: string | undefined): Promise<void> {
   rmSync(tmp, { recursive: true, force: true })
   mkdirSync(join(tmp, 'data'), { recursive: true })
   try {
+    const files: Record<string, string> = {}
     for (const e of readdirSync(p.data, { withFileTypes: true })) {
       if (!e.isFile()) continue
       const src = join(p.data, e.name)
       if (e.name.endsWith('.ndjson')) {
-        await compressFile(src, join(tmp, 'data', `${e.name}.gz`))
+        const outName = `${e.name}.gz`
+        const dest = join(tmp, 'data', outName)
+        await compressFile(src, dest)
+        files[outName] = await fileSha256(dest)
       } else {
-        copyFileSync(src, join(tmp, 'data', e.name))
+        const dest = join(tmp, 'data', e.name)
+        copyFileSync(src, dest)
+        files[e.name] = await fileSha256(dest)
       }
     }
     copyFileSync(p.schema, join(tmp, 'schema.prisma'))
     if (existsSync(p.migrations)) cpSync(p.migrations, join(tmp, 'migrations'), { recursive: true })
-    const meta: Meta = { name, createdAt: new Date().toISOString() }
+    const meta: Meta = { name, createdAt: new Date().toISOString(), files }
     writeFileSync(join(tmp, 'meta.json'), JSON.stringify(meta, null, 2) + '\n')
     renameSync(tmp, dir)
   } finally {
@@ -144,8 +158,18 @@ export async function checkoutCommand(name: string | undefined, flags: { force: 
     }
   }
 
-  const tmp = p.data + '.tmp'
+  const meta: Meta = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'))
   const srcData = join(dir, 'data')
+  if (meta.files) {
+    for (const [rel, expected] of Object.entries(meta.files)) {
+      const target = join(srcData, rel)
+      if (!existsSync(target) || (await fileSha256(target)) !== expected) {
+        throw new Error(`Archive file "${name}/data/${rel}" is corrupted or missing (checksum mismatch). Checkout aborted.`)
+      }
+    }
+  }
+
+  const tmp = p.data + '.tmp'
   rmSync(tmp, { recursive: true, force: true })
   mkdirSync(tmp, { recursive: true })
   try {

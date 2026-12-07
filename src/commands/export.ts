@@ -8,9 +8,9 @@ import { type Model, activeModels, loadSchema, lowerFirst } from '../schema'
 
 const BATCH = 5000
 
-async function dumpModel(prisma: any, m: Model, file: string): Promise<number> {
+async function dumpModel(reader: any, m: Model, file: string): Promise<number> {
   writeFileSync(file, '')
-  const delegate = prisma[lowerFirst(m.name)]
+  const delegate = reader[lowerFirst(m.name)]
   const orderBy = m.key ? m.key.fields.map((f) => ({ [f]: 'asc' })) : undefined
   let skip = 0
   for (;;) {
@@ -21,6 +21,17 @@ async function dumpModel(prisma: any, m: Model, file: string): Promise<number> {
     if (rows.length < BATCH) break
   }
   return skip
+}
+
+async function withSnapshotRead<T>(prisma: any, provider: string, fn: (reader: any) => Promise<T>): Promise<T> {
+  if (provider === 'postgresql' || provider === 'mysql') {
+    return prisma.$transaction((tx: any) => fn(tx), {
+      isolationLevel: 'RepeatableRead',
+      timeout: 3_600_000,
+      maxWait: 60_000,
+    })
+  }
+  return fn(prisma)
 }
 
 export async function exportCommand(flags: { tables: string | null } = { tables: null }): Promise<void> {
@@ -47,19 +58,21 @@ export async function exportCommand(flags: { tables: string | null } = { tables:
     targets = names.map((n) => byName.get(n)!)
   }
 
-  const { prisma } = await openClient(p, schema, await readDatabaseUrl(p))
+  const { prisma, provider } = await openClient(p, schema, await readDatabaseUrl(p))
 
   if (partial) {
     const temps: string[] = []
     try {
-      for (const m of targets) {
-        const dest = join(p.data, `${m.name}.ndjson`)
-        const tmpFile = dest + '.tmp'
-        temps.push(tmpFile)
-        const count = await dumpModel(prisma, m, tmpFile)
-        renameSync(tmpFile, dest)
-        console.log(`${m.name}: ${count} row(s)`)
-      }
+      await withSnapshotRead(prisma, provider, async (reader) => {
+        for (const m of targets) {
+          const dest = join(p.data, `${m.name}.ndjson`)
+          const tmpFile = dest + '.tmp'
+          temps.push(tmpFile)
+          const count = await dumpModel(reader, m, tmpFile)
+          renameSync(tmpFile, dest)
+          console.log(`${m.name}: ${count} row(s)`)
+        }
+      })
     } finally {
       for (const t of temps) rmSync(t, { force: true })
       await prisma.$disconnect()
@@ -72,10 +85,12 @@ export async function exportCommand(flags: { tables: string | null } = { tables:
   rmSync(tmp, { recursive: true, force: true })
   mkdirSync(tmp, { recursive: true })
   try {
-    for (const m of targets) {
-      const count = await dumpModel(prisma, m, join(tmp, `${m.name}.ndjson`))
-      console.log(`${m.name}: ${count} row(s)`)
-    }
+    await withSnapshotRead(prisma, provider, async (reader) => {
+      for (const m of targets) {
+        const count = await dumpModel(reader, m, join(tmp, `${m.name}.ndjson`))
+        console.log(`${m.name}: ${count} row(s)`)
+      }
+    })
     copyFileSync(p.schema, join(tmp, '_schema.prisma'))
     rmSync(p.data, { recursive: true, force: true })
     renameSync(tmp, p.data)

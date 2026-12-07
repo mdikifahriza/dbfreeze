@@ -1,9 +1,9 @@
-import { appendFileSync, copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readNdjson } from '../lib/ndjson'
 import { paths } from '../paths'
 import { readConfig, runPrisma } from '../runtime'
-import { type Field, type Model, parseSchema, scalarFields } from '../schema'
+import { type Field, type Model, type Schema, parseSchema, scalarFields } from '../schema'
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 const BATCH = 5000
@@ -111,6 +111,25 @@ function stepsFor(oldModels: Map<string, Model>, newModels: Map<string, Model>, 
   return steps
 }
 
+async function checkRemovedEnumValues(model: Model, file: string, newSchema: Schema, shrunkenEnums: Set<string>): Promise<void> {
+  if (!existsSync(file)) return
+  const enumFields = scalarFields(model).filter((f) => f.kind === 'enum' && shrunkenEnums.has(f.type))
+  if (enumFields.length === 0) return
+  for await (const { row, line } of readNdjson(file)) {
+    for (const f of enumFields) {
+      const v = row[f.name]
+      if (v === null || v === undefined) continue
+      const allowed = newSchema.enums.get(f.type)
+      const vals = f.isList && Array.isArray(v) ? v : [v]
+      for (const item of vals) {
+        if (!allowed?.has(String(item))) {
+          throw new Error(`${model.name}:${line} column "${f.name}" has value "${String(item)}", which is no longer in enum ${f.type}`)
+        }
+      }
+    }
+  }
+}
+
 async function transform(file: string, step: Step, write: boolean): Promise<void> {
   if (!existsSync(file)) return
   const tmp = file + '.tmp'
@@ -155,7 +174,36 @@ export async function migrateCommand(name: string | undefined): Promise<void> {
   const steps = stepsFor(oldSchema.models, newSchema.models, exclude)
   const file = (n: string) => join(p.data, `${n}.ndjson`)
 
+  const shrunkenEnums = new Set<string>()
+  for (const [ename, oldMembers] of oldSchema.enums) {
+    const nextMembers = newSchema.enums.get(ename)
+    if (!nextMembers) continue
+    for (const m of oldMembers) {
+      if (!nextMembers.has(m)) {
+        shrunkenEnums.add(ename)
+        break
+      }
+    }
+  }
+
   for (const s of steps) if (s.kind === 'alter') await transform(file(s.name), s, false)
+  if (shrunkenEnums.size > 0) {
+    for (const m of newSchema.models.values()) {
+      if (!exclude.has(m.name)) await checkRemovedEnumValues(m, file(m.name), newSchema, shrunkenEnums)
+    }
+  }
+
+  const destructive: string[] = []
+  for (const s of steps) {
+    const f = file(s.name)
+    const hasData = existsSync(f) && statSync(f).size > 0
+    if (!hasData) continue
+    if (s.kind === 'drop') destructive.push(`drop model ${s.name}`)
+    else if (s.removed.length > 0) destructive.push(`${s.name}: drop ${s.removed.join(', ')}`)
+  }
+  if (destructive.length > 0) {
+    console.warn(`Warning: migration will remove snapshot data (${destructive.join('; ')}). Run \`dbfreeze commit\` first if you need a backup.`)
+  }
 
   const before = existsSync(p.migrations) ? readdirSync(p.migrations) : []
   const r = runPrisma(p, ['migrate', 'dev', '--create-only', '--name', name])

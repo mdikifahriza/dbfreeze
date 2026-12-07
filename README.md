@@ -77,6 +77,7 @@ dbfreeze seed --yes
 - Models containing `Unsupported(...)` columns must be added to `exclude` in `config.json`.
 - Required self-relations and unbreakable required foreign-key cycles cannot be seeded (optional self-relations and optional cycle edges are handled by inserting `null` first and updating afterwards).
 - The only raw SQL executed is `setval` for `autoincrement()` columns in PostgreSQL after seeding.
-- `export` does not use a snapshot transaction; avoid writing to the database while exporting.
+- `export` uses a `RepeatableRead` transaction on PostgreSQL and MySQL (SQLite runs sequentially; avoid concurrent writes on SQLite while exporting).
+- `seed` warns when `_schema.prisma` has a different datasource `provider` than `schema.prisma`, validates scalar types, `enum` members, all `@unique` keys, and PostgreSQL null bytes (`\u0000`); `push` verifies `prisma/migrations/migration_lock.toml` matches `schema.prisma`.
 - `history/` is the sole history store and is git-ignored. If deleted, commits cannot be recovered.
-- Only `history/<name>/data/*.ndjson` snapshots are gzip-compressed (`.ndjson.gz`); working `prisma/dbfreeze/data/*.ndjson` files remain uncompressed. Older uncompressed commits in `history/` remain readable by `diff` and `checkout`.
+- Only `history/<name>/data/*.ndjson` snapshots are gzip-compressed (`.ndjson.gz`), with SHA-256 checksums recorded in `meta.json` and verified on `checkout`; working `prisma/dbfreeze/data/*.ndjson` files remain uncompressed. Older commits without checksums or compression remain readable by `diff` and `checkout`.

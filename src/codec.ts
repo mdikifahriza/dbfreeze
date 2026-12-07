@@ -3,9 +3,14 @@ import { scalarFields } from './schema'
 
 export type Row = Record<string, unknown>
 
-function encodeOne(f: Field, v: unknown): unknown {
+function encodeOne(model: string, f: Field, v: unknown): unknown {
   if (f.kind === 'enum') return v
   switch (f.type) {
+    case 'Float':
+      if (typeof v === 'number' && !Number.isFinite(v)) {
+        throw new Error(`${model}.${f.name}: non-finite Float (${String(v)}) cannot be serialized to JSON`)
+      }
+      return v
     case 'DateTime':
       return (v as Date).toISOString()
     case 'BigInt':
@@ -24,7 +29,7 @@ export function encodeRow(m: Model, row: Row): Row {
   for (const f of scalarFields(m)) {
     const v = row[f.name]
     if (v === null || v === undefined) out[f.name] = null
-    else out[f.name] = f.isList ? (v as unknown[]).map((x) => encodeOne(f, x)) : encodeOne(f, v)
+    else out[f.name] = f.isList ? (v as unknown[]).map((x) => encodeOne(m.name, f, x)) : encodeOne(m.name, f, v)
   }
   return out
 }
