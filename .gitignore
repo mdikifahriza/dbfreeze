@@ -1,6 +1,3 @@
 node_modules
 dist
 *.tgz
-
-# The test suite is worked on locally — not published to the public repo
-/test/

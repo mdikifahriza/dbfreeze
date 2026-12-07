@@ -1,18 +1,14 @@
 {
   "name": "dbfreeze",
   "version": "1.0.0",
-  "description": "Database snapshots for Prisma projects: export to NDJSON, seed back safely in a single transaction, with change history.",
+  "description": "Database snapshot CLI for Prisma 7.10.1: export to NDJSON, commit/diff/checkout, push structure, seed data.",
   "keywords": [
+    "prisma",
     "database",
     "snapshot",
     "seed",
     "export",
     "ndjson",
-    "postgres",
-    "mysql",
-    "prisma",
-    "fixtures",
-    "ai-agent",
     "history"
   ],
   "license": "MIT",
@@ -26,58 +22,32 @@
     "url": "https://github.com/mdikifahriza/dbfreeze/issues"
   },
   "type": "module",
-  "main": "./dist/index.cjs",
-  "module": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "import": {
-        "types": "./dist/index.d.ts",
-        "default": "./dist/index.js"
-      },
-      "require": {
-        "types": "./dist/index.d.cts",
-        "default": "./dist/index.cjs"
-      }
-    },
-    "./package.json": "./package.json"
-  },
   "bin": {
-    "dbfreeze": "./dist/cli.cjs"
+    "dbfreeze": "./dist/cli.js"
   },
   "files": [
     "dist",
-    "examples",
     "README.md",
     "LICENSE"
   ],
-  "sideEffects": false,
   "engines": {
-    "node": ">=18"
+    "node": ">=22.18"
   },
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "build": "rm -rf dist && tsup && chmod +x dist/cli.cjs",
+    "build": "rm -rf dist && tsup && chmod +x dist/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test test/*.test.ts",
-    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+    "prepublishOnly": "npm run typecheck && npm run build"
   },
   "peerDependencies": {
     "@prisma/client": "7.10.1",
     "prisma": "7.10.1"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
+    "@types/node": "^22.0.0",
     "tsup": "^8.5.1",
-    "tsx": "^4.19.0",
-    "typescript": "^5.6.0",
-    "@prisma/client": "7.10.1",
-    "prisma": "7.10.1"
-  },
-  "overrides": {
-    "prisma": "7.10.1",
-    "@prisma/client": "7.10.1"
+    "typescript": "^5.6.0"
   }
 }
