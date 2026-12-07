@@ -15,3 +15,22 @@ export function ensureGitattributes(dataDir: string): boolean {
   fs.writeFileSync(file, GITATTRIBUTES_CONTENT)
   return true
 }
+
+export function ensureGitignore(dataDir: string, cwd: string): boolean {
+  const gitignore = path.join(cwd, '.gitignore')
+  const dataDirRel = path.relative(cwd, dataDir).replace(/\\/g, '/')
+  const lines = [
+    `# dbfreeze: ignore snapshot data directory (untracked by default)`,
+    `${dataDirRel}/`,
+  ].join('\n') + '\n'
+
+  let existing = ''
+  if (fs.existsSync(gitignore)) {
+    existing = fs.readFileSync(gitignore, 'utf8')
+  }
+
+  if (existing.includes(dataDirRel + '/')) return false
+
+  fs.appendFileSync(gitignore, existing ? '\n' + lines : lines)
+  return true
+}

@@ -1,13 +1,5 @@
 export type Dialect = 'postgres' | 'mysql'
 
-export interface SqlClient {
-  readonly dialect: Dialect
-  query(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]>
-  execute(sql: string, params?: unknown[]): Promise<void>
-  transaction<T>(fn: (tx: SqlClient) => Promise<T>, options?: { mode?: 'read' | 'write' }): Promise<T>
-  close?(): Promise<void>
-}
-
 export type CanonicalType =
   | 'int'
   | 'bigint'

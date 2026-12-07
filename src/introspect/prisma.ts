@@ -1,7 +1,6 @@
 import fs from 'node:fs'
 import type { DeferredColumns, TableConfig } from '../types'
 import { analyzeForeignKeys, type FkEdge } from '../core/graph'
-import { isSensitiveColumn } from '../core/redact'
 
 function toCamelCase(modelName: string): string {
   return modelName.charAt(0).toLowerCase() + modelName.slice(1)
@@ -82,17 +81,4 @@ export function readPrismaTables(schemaPath: string): TableConfig[] {
   return analyze(fs.readFileSync(schemaPath, 'utf8')).tables
 }
 
-export function detectSensitiveFields(schemaPath: string): string[] {
-  const models = parseModels(fs.readFileSync(schemaPath, 'utf8'))
-  const modelNames = new Set(models.map((m) => m.name))
-  const found: string[] = []
-  for (const { file, body } of models) {
-    for (const line of body.split('\n')) {
-      const m = line.match(/^\s*(\w+)\s+(\w+)/)
-      if (!m || line.trim().startsWith('@@') || line.trim().startsWith('//')) continue
-      if (modelNames.has(m[2])) continue
-      if (isSensitiveColumn(m[1])) found.push(`${file}.${m[1]}`)
-    }
-  }
-  return found
-}
+

@@ -61,7 +61,6 @@ export function buildSchemaMarkdown(schema: SchemaJson, manifest: Manifest): str
         if (i !== -1) notes.push(`FK → ${f.refTable}.${f.refColumns[i]}${t.deferredColumns?.includes(c.name) ? ' (deferred)' : ''}`)
       }
       if (c.generated) notes.push('generated, not exported')
-      if (m?.redacted?.includes(c.name)) notes.push('masked')
       lines.push(`| ${c.name} | ${c.type} | ${c.nullable ? 'yes' : 'no'} | ${notes.join('; ')} |`)
     }
     lines.push('')

@@ -1,20 +1,38 @@
-dbfreeze — quick cheat sheet (npm v0.5.1 · composer v0.1.2)
+dbfreeze — quick cheat sheet (npm v1.0.0 · composer v0.1.2)
 
 In short
   Snapshot the DB contents to NDJSON files → restore any time, in a single transaction, with
-  checksum verification. Good for: tracking dev data in git, resetting after testing, being read by AI without a DB connection.
+  checksum verification. Good for: tracking dev data, resetting after testing, being read by AI without a DB connection.
+  Optional tamper-evident change history (commit / rollback / verify) and Prisma schema-change helpers.
 
 npm
   npm i dbfreeze pg          # or mysql2
-  npx dbfreeze init           # detect the engine, create the config
+  npx dbfreeze init           # detect the engine, create the config (dataDir is added to .gitignore)
   npx dbfreeze info           # detected tables + row counts (no dump)
-  npx dbfreeze export         # dump all tables to ndjson + manifest (read-only)
+  npx dbfreeze doctor         # check config, DB connection, writable dataDir
+  npx dbfreeze export         # dump all tables to ndjson + manifest (read-only on the DB)
+  npx dbfreeze export --tables a,b   # partial export (needs a previous full snapshot)
   npx dbfreeze seed --dry-run # validate the snapshot (does not touch the DB)
-  npx dbfreeze seed           # restore
+  npx dbfreeze seed           # restore (overwrites table contents)
+  npx dbfreeze seed --tables a,b     # partial restore
   npx dbfreeze push --check   # test your edits of data/*.ndjson (rolled back, no effect)
   npx dbfreeze push           # apply your edits of data/*.ndjson, manifest follows automatically
   npx dbfreeze reseal         # bring the manifest in sync with the files (no DB)
+  npx dbfreeze generate       # (Prisma) table list + FK order from schema.prisma
   npm uninstall dbfreeze
+
+npm — data history (works with or without `tables`)
+  npx dbfreeze commit -m <name>                  # diff DB vs snapshot → data-history/<ts>_<slug>/, refresh snapshot
+  npx dbfreeze commit -m <name> --skip-snapshot  # history only, mark manifest `pending`
+  npx dbfreeze catchup                           # write .ndjson from DB, clear `pending`
+  npx dbfreeze rollback <name>                   # reverse all operations after entry <name>
+  npx dbfreeze verify                            # check the hash chain of data-history/
+  npx dbfreeze status                            # .ndjson ↔ manifest ↔ DB ↔ history in sync? (exit 1 if not)
+
+npm — Prisma schema changes (config needs `tables`, prisma CLI installed)
+  npx dbfreeze schema            # dry-run: detected column changes + blocked ones
+  npx dbfreeze schema --apply    # adapt data/*.ndjson (removed values → data/down/)
+  npx dbfreeze migrate -m <name> # prisma migrate --create-only → adapt .ndjson → commit → prisma migrate → verify
 
 composer
   composer require prhatara/dbfreeze
@@ -28,14 +46,18 @@ Types & features
   Types: int, bigint, decimal, float, bool, text, uuid, enum, datetime (ISO UTC),
          date, time, json, bytes (base64), bit, array (postgres)
   Consistent export (one read-only transaction), streaming, flat memory.
-  Redaction (optional, deterministic): hash / fake-email / mask / fake-text / null / callable.
-  Manifest: sha256 + row count + column types.
+  Manifest: sha256 + row count + column types + dbState.
   Seed: 1 transaction, TRUNCATE+INSERT+FK patch, automatic rollback on failure.
+  No redaction: snapshots hold real data — use `exclude` or keep dataDir out of git.
 
-Npm-only extras: info, doctor (checks config/connection/writable dataDir), --tables (partial restore),
-                 generate (Prisma → tables+dependsOn).
+Npm-only extras: info, doctor, --tables (partial export/restore), generate (Prisma → tables+dependsOn),
+                 push / reseal, commit / catchup / rollback / verify / status, schema / migrate.
 Composer-only:   Laravel-specific — Artisan commands, config/dbfreeze.php (publish tag dbfreeze-config).
                  (No info/doctor/generate — use npm if you need a quick DB inspection.)
 
+Environment
+  DATABASE_URL        read from the environment, .env and .env.local (Node >= 20.12)
+  DBFREEZE_DEBUG=1    print the stack trace on errors
+
 Connection target
-  The target (host/port/db) is printed at the start of seed, without credentials.
+  The target (host/port/db) is printed at the start of seed and push, without credentials.

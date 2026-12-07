@@ -71,7 +71,6 @@ export function resealManifest({ dataDir, files, schema, keyOf = (f) => f, dbSta
       rows: rows.length,
       sha256: sha256(raw),
       columns,
-      ...(old?.redacted?.length ? { redacted: old.redacted } : {}),
       ...(state ? { dbState: state } : {}),
     }
     if (JSON.stringify(entry) !== JSON.stringify(old)) updated.push(file)

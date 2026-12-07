@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import path from 'node:path'
 import fs from 'node:fs'
-import type { DbfreezeConfig } from './types'
+import type { DbfreezeConfig, Row, TableConfig } from './types'
+import type { ParsedPrismaSchema } from './index'
+import { parseNdjsonLines } from './codec'
 
 const CONFIG_CANDIDATES = [
   'dbfreeze.config.ts',
@@ -21,24 +23,51 @@ function findConfig(cwd: string): { file: string; ext: string } | null {
 }
 
 function printUsage() {
-  console.log(`dbfreeze — snapshot export/seed, ORM & DB agnostic
+  console.log(`dbfreeze — snapshot export/seed for Prisma 7.10.1
 
 Usage:
-  npx dbfreeze init [--db postgres|mysql] [--dir ./data] [--force]
-                           Create an initial dbfreeze.config.(ts|cjs).
   npx dbfreeze generate [--schema <path>] [--out <path>]
                            Read schema.prisma and write the table list automatically
   npx dbfreeze export [--tables a,b] [--no-doc]
-                           Dump all tables to NDJSON + manifest.json (+ _schema.json, SCHEMA.md
-                           if the adapter can read the DB structure). --tables = partial export.
+                           Dump all tables to NDJSON + manifest.json. --tables = partial export.
   npx dbfreeze info [--tables a,b]
-                           Print the engine, connection, and row count per table (no dump)
+                           Print the row count per table (no dump)
   npx dbfreeze doctor      Check the config, the DB connection, and that dataDir is writable
   npx dbfreeze seed       Restore the snapshot back into the DB (one transaction, rolled back on failure)
   npx dbfreeze seed --tables users,posts   Restore only specific tables (partial restore)
                            Note: other tables are NOT truncated and NOT restored
   npx dbfreeze seed --dry-run
                            Validate the snapshot (checksums, insert order) without touching the DB
+
+Track data changes over time (commit history):
+  npx dbfreeze commit -m <nama>
+                            Bandingkan DB saat ini dengan snapshot terakhir, catat insert/update/delete
+                            ke data-history/<timestamp>_<slug>/, lalu perbarui snapshot data/.
+                            Tidak menulis apa pun bila tidak ada perubahan.
+  npx dbfreeze commit -m <nama> --skip-snapshot
+                            Hanya catat riwayat ke data-history/, tidak menimpa .ndjson.
+                            Tandai pending — jalankan dbfreeze catchup setelahnya.
+  npx dbfreeze catchup      Terapkan perubahan tertinggal: tulis .ndjson dari DB,
+                            hapus tanda pending di manifest.
+  npx dbfreeze rollback <nama>
+                            Kembalikan data ke entri riwayat tertentu dengan membalik
+                            semua operasi setelahnya (insert→delete, update→before, delete→insert).
+  npx dbfreeze verify       Verifikasi rantai hash semua entri data-history (tidak ada entri yang rusak
+                            atau disisipkan di tengah).
+  npx dbfreeze status       Cek apakah file .ndjson, database, dan riwayat sinkron.
+
+Adjust snapshot for schema changes (Fase 2):
+  npx dbfreeze schema [--apply]
+                            Bandingkan schema.prisma dengan snapshot terakhir,
+                            tampilkan perubahan kolom/tabel, dan opsi menyesuaikan
+                            file .ndjson (hapus/tambah/rename kolom). Tanpa --apply
+                            hanya menampilkan rencana (dry-run).
+
+Migrasi lengkap (Fase 3):
+  npx dbfreeze migrate -m <nama>
+                            Jalankan \`prisma migrate dev --create-only\`, sesuaikan
+                            .ndjson dengan perubahan skema, catat riwayat commit,
+                            terapkan migrasi ke database, lalu verifikasi hash (M5).
 
 Edit data through files (for AI / manual):
   npx dbfreeze push --check [--tables a,b]
@@ -57,21 +86,26 @@ Edit data through files (for AI / manual):
 Default --schema: ./prisma/schema.prisma
 Default --out:    ./dbfreeze.tables.generated.ts
 
-Requires a "dbfreeze.config.ts" (or .js) file in the project root. SQL mode (no ORM, tables read from the DB):
+Requires a "dbfreeze.config.ts" (or .js) file in the project root:
 
-  import { defineConfig, createSqlAdapter, pgClient } from 'dbfreeze'
-  import { Pool } from 'pg'
+  import { defineConfig, createPrismaAdapter } from 'dbfreeze'
+  import { tables, deferredColumns } from './dbfreeze.tables.generated'
+  import { prisma } from './src/db'   // your PrismaClient (prisma 7.10.1)
 
   export default defineConfig({
-    adapter: createSqlAdapter({ client: pgClient(new Pool({ connectionString: process.env.DATABASE_URL })) }),
+    adapter: createPrismaAdapter({ prisma }),
+    tables,
+    deferredColumns,
     dataDir: './data',
   })
 
-ORM mode: also set \`tables\` (see \`npx dbfreeze generate\` for Prisma).
+Generate the table list with \`npx dbfreeze generate\`.
 `)
 }
 
-async function loadConfig(cwd: string): Promise<DbfreezeConfig> {
+type LoadedConfig = DbfreezeConfig & { tables: TableConfig[] }
+
+async function loadConfig(cwd: string): Promise<LoadedConfig> {
   const found = findConfig(cwd)
   if (!found) {
     console.error(`❌ Could not find dbfreeze.config.(ts|js) in ${cwd}`)
@@ -96,11 +130,11 @@ async function loadConfig(cwd: string): Promise<DbfreezeConfig> {
     console.error(`❌ ${path.basename(found.file)} must export { adapter, dataDir }`)
     process.exit(1)
   }
-  if (!config.tables && typeof config.adapter.introspect !== 'function') {
-    console.error(`❌ ${path.basename(found.file)}: set \`tables\`, or use an adapter that can read the DB structure (createSqlAdapter).`)
+  if (!config.tables) {
+    console.error(`❌ ${path.basename(found.file)}: \`tables\` is required. Run \`npx dbfreeze generate\`.`)
     process.exit(1)
   }
-  return config
+  return config as LoadedConfig
 }
 
 function flagValue(name: string, fallback: string): string {
@@ -118,7 +152,7 @@ async function runGenerate(cwd: string) {
     process.exit(1)
   }
 
-  const { readPrismaTables, detectDeferredColumns, detectSensitiveFields } = await import('./introspect/prisma')
+  const { readPrismaTables, detectDeferredColumns } = await import('./introspect/prisma')
   const tables = readPrismaTables(schemaPath)
 
   if (tables.length === 0) {
@@ -158,13 +192,6 @@ export const deferredColumns: DeferredColumns = ${JSON.stringify(deferredColumns
     console.log(`\n⚠️  ${warnings.length} warnings:`)
     for (const w of warnings) console.log(`  - ${w}`)
   }
-
-  const sensitive = detectSensitiveFields(schemaPath)
-  if (sensitive.length > 0) {
-    console.log(`\n🕶️  ${sensitive.length} columns look sensitive (password/token/secret/email/phone):`)
-    for (const f of sensitive) console.log(`  - ${f}`)
-    console.log('   The snapshot stores real data. Do not commit it to a shared repository.')
-  }
 }
 
 function loadDotEnv(cwd: string) {
@@ -187,61 +214,26 @@ function detectSeedTarget() {
   return parseDatabaseUrl(process.env.DATABASE_URL ?? '')
 }
 
-async function runInitCommand(cwd: string) {
-  const { runInit } = await import('./init')
-  const db = flagValue('--db', '')
-  if (db && db !== 'postgres' && db !== 'mysql') {
-    console.error('❌ --db must be postgres or mysql')
-    process.exit(1)
-  }
-  try {
-    const result = runInit({
-      cwd,
-      dialect: (db || undefined) as 'postgres' | 'mysql' | undefined,
-      dataDir: flagValue('--dir', './data'),
-      force: process.argv.includes('--force'),
-      log: (l) => console.log(l),
-    })
-    for (const w of result.warnings) console.log(`⚠️  ${w}`)
-    console.log('\nNext steps:')
-    console.log('  1. Make sure DATABASE_URL is correct (seed OVERWRITES the table contents in that DB)')
-    console.log('  2. npx dbfreeze export')
-    console.log('  3. npx dbfreeze seed --dry-run')
-  } catch (err) {
-    console.error('❌', err instanceof Error ? err.message : err)
-    process.exit(1)
-  }
-}
-
 async function runInfoCommand(cwd: string) {
   loadDotEnv(cwd)
   const config = await loadConfig(cwd)
   const adapter = config.adapter
-  if (typeof adapter.introspect !== 'function') {
-    console.error('❌ The adapter cannot read the DB structure (it needs createSqlAdapter or an adapter that has an introspect() method).')
-    process.exit(1)
-  }
   try {
-    const { MIGRATION_TABLES } = await import('./core/resolve')
-    const schema = await adapter.introspect()
-    const excluded = new Set([...(config.exclude ?? [])])
+    const excluded = new Set(config.exclude ?? [])
     const onlyRaw = flagValue('--tables', '')
     const only = onlyRaw ? new Set(onlyRaw.split(',').map((s) => s.trim()).filter(Boolean)) : null
+    const all = (config.tables ?? []).filter((t) => !excluded.has(t.file))
+    const shown = all.filter((t) => !only || only.has(t.file))
 
-    const tableNames = Object.keys(schema.tables).filter((n) => !MIGRATION_TABLES.includes(n) && !excluded.has(n)).sort()
-    const shown = tableNames.filter((n) => !only || only.has(n))
+    console.log(`Exclude  : ${excluded.size ? [...excluded].join(', ') : '(none)'}`)
+    console.log(`Tables   : ${shown.length}${only ? ` (of ${all.length})` : ''}`)
 
-    console.log(`Engine   : ${schema.dialect}`)
-    console.log(`Exclude  : ${[...excluded].length ? [...excluded].join(', ') : '(none)'}`)
-    console.log(`Tables   : ${shown.length}${only ? ` (of ${tableNames.length})` : ''}`)
-
-    for (const name of shown) {
-      const pk: string[] = (schema.tables as any)[name]?.primaryKey ?? []
+    for (const t of shown) {
       try {
-        const rows = typeof adapter.count === 'function' ? await adapter.count(name) : '?'
-        console.log(`  - ${name}${pk.length ? ' [PK: ' + pk.join(', ') + ']' : ''} — ${rows} rows`)
+        const rows = typeof adapter.count === 'function' ? await adapter.count(t.key) : (await adapter.findMany(t.key)).length
+        console.log(`  - ${t.file} — ${rows} rows`)
       } catch {
-        console.log(`  - ${name}${pk.length ? ' [PK: ' + pk.join(', ') + ']' : ''} — (failed to read row count)`)
+        console.log(`  - ${t.file} — (failed to read row count)`)
       }
     }
   } finally {
@@ -254,7 +246,7 @@ async function runDoctorCommand(cwd: string) {
   const add = (label: string, ok: boolean, detail?: string) => checks.push({ label, ok, detail })
 
   loadDotEnv(cwd)
-  let config: DbfreezeConfig | null = null
+  let config: LoadedConfig | null = null
   try {
     config = await loadConfig(cwd)
     add('config', true, 'dbfreeze.config.* found and parsed correctly')
@@ -264,21 +256,12 @@ async function runDoctorCommand(cwd: string) {
 
   if (config) {
     try {
-      const { MIGRATION_TABLES } = await import('./core/resolve')
-      if (typeof config.adapter.introspect !== 'function') {
-        add('introspect', false, 'the adapter has no introspect() method — use createSqlAdapter for a full diagnosis')
-      } else {
-        const schema = await config.adapter.introspect()
-        add('introspect', true, `dialect: ${schema.dialect}, ${Object.keys(schema.tables).length} tables read`)
-        const excluded = new Set(config.exclude ?? [])
-        const missing = MIGRATION_TABLES.filter((t) => !schema.tables[t])
-        add('table_migrations', true, missing.length === MIGRATION_TABLES.length ? 'no rewrite needed' : 'ok')
-        if (excluded.size > 0) {
-          add('exclude', true, [...excluded].join(', '))
-        }
-      }
+      const first = config.tables?.[0]
+      if (!first) throw new Error('`tables` is empty')
+      const n = typeof config.adapter.count === 'function' ? await config.adapter.count(first.key) : (await config.adapter.findMany(first.key)).length
+      add('database', true, `connected, ${first.key}: ${n} rows`)
     } catch (err) {
-      add('introspect', false, err instanceof Error ? err.message : String(err))
+      add('database', false, err instanceof Error ? err.message : String(err))
     }
 
     try {
@@ -291,7 +274,7 @@ async function runDoctorCommand(cwd: string) {
       add('dataDir', false, err instanceof Error ? err.message : String(err))
     }
 
-    try { config.adapter.close?.() } catch { }
+    try { await config.adapter.close?.() } catch { }
   }
 
   for (const c of checks) {
@@ -303,7 +286,7 @@ async function runDoctorCommand(cwd: string) {
 
 async function main() {
   const command = process.argv[2]
-  if (command !== 'export' && command !== 'seed' && command !== 'generate' && command !== 'init' && command !== 'info' && command !== 'doctor' && command !== 'push' && command !== 'reseal') {
+  if (command !== 'export' && command !== 'seed' && command !== 'generate' && command !== 'info' && command !== 'doctor' && command !== 'push' && command !== 'reseal' && command !== 'commit' && command !== 'verify' && command !== 'schema' && command !== 'migrate' && command !== 'status' && command !== 'catchup' && command !== 'rollback') {
     printUsage()
     process.exit(command ? 1 : 0)
   }
@@ -318,19 +301,185 @@ async function main() {
     return
   }
 
-  if (command === 'init') {
-    await runInitCommand(process.cwd())
-    return
-  }
-
   if (command === 'generate') {
     await runGenerate(process.cwd())
     return
   }
 
+  if (command === 'verify') {
+    loadDotEnv(process.cwd())
+    const config = await loadConfig(process.cwd())
+    const { verifyHistory } = await import('./index')
+    const result = await verifyHistory(config.dataDir)
+    if (result.valid) {
+      console.log(`✅ History valid: ${result.entries} entry(ies), hash chain intact.`)
+    } else {
+      console.error(`❌ History invalid: ${result.entries} entry(ies), ${result.problems.length} problem(s):`)
+      for (const p of result.problems) console.error(`  - ${p}`)
+      process.exit(1)
+    }
+    return
+  }
+
+  if (command === 'schema') {
+    const apply = process.argv.includes('--apply')
+    const schemaPath = path.resolve(process.cwd(), flagValue('--schema', 'prisma/schema.prisma'))
+    if (!fs.existsSync(schemaPath)) {
+      console.error(`❌ schema.prisma not found at ${schemaPath}`)
+      process.exit(1)
+    }
+    const config = await loadConfig(process.cwd())
+    if (!config.tables) {
+      console.error('❌ `tables` is required in dbfreeze.config for schema adjustment. Run `npx dbfreeze generate` first.')
+      process.exit(1)
+    }
+    const { parsePrismaSchema, diffSchemas, planSchemaChange, updateSnapshotAfterSchemaChange } = await import('./index')
+    const currentSchema = parsePrismaSchema(fs.readFileSync(schemaPath, 'utf8'))
+
+    const prevSchemaPath = path.join(config.dataDir, '.schema-prisma.json')
+    let beforeSchema: ParsedPrismaSchema | null = null
+    if (fs.existsSync(prevSchemaPath)) {
+      beforeSchema = JSON.parse(fs.readFileSync(prevSchemaPath, 'utf8')) as ParsedPrismaSchema
+    }
+
+    if (!beforeSchema) {
+      fs.mkdirSync(config.dataDir, { recursive: true })
+      fs.writeFileSync(prevSchemaPath, JSON.stringify(currentSchema, null, 2) + '\n')
+      console.log(`✅ Schema baseline stored at ${prevSchemaPath}. No previous schema to diff.`)
+      return
+    }
+
+    const changes = diffSchemas(beforeSchema, currentSchema)
+    const plan = planSchemaChange(changes, {})
+
+    console.log(`\n📋 Schema changes detected: ${changes.length}`)
+    if (changes.length === 0) {
+      console.log('   (no changes)')
+    } else {
+      for (const raw of changes) {
+        const c = raw as any
+        console.log(`   - ${c.kind}: ${c.table}${c.column ? `.${c.column}` : ''}${c.oldName ? ` → ${c.newName}` : ''}${c.oldType ? ` (${c.oldType} → ${c.newType})` : ''}`)
+      }
+    }
+
+    if (plan.blocked.length > 0) {
+      console.log(`\n🚫 Blocked (${plan.blocked.length}):`)
+      for (const b of plan.blocked) console.log(`   - ${b}`)
+    }
+
+    if (!apply) {
+      console.log('\n🔍 Dry-run only. Re-run with --apply to adjust .ndjson files.')
+      return
+    }
+
+    if (!plan.canProceed) {
+      console.error('\n❌ Cannot apply — blocked changes above must be resolved first.')
+      process.exit(1)
+    }
+
+    const currentRows: Record<string, Row[]> = {}
+    for (const table of config.tables) {
+      const ndjson = path.join(config.dataDir, `${table.file}.ndjson`)
+      if (fs.existsSync(ndjson)) {
+        const raw = fs.readFileSync(ndjson, 'utf8')
+        const parsed = parseNdjsonLines(raw, `${table.file}.ndjson`)
+        currentRows[table.file] = parsed.map((p) => p.row)
+      }
+    }
+
+    const result = await updateSnapshotAfterSchemaChange({
+      dataDir: config.dataDir,
+      tables: config.tables,
+      beforeSchema,
+      afterSchema: currentSchema,
+      currentRows,
+      downDir: path.join(config.dataDir, 'down'),
+      log: (m) => console.log(m),
+    })
+
+    fs.writeFileSync(prevSchemaPath, JSON.stringify(currentSchema, null, 2) + '\n')
+    return
+  }
+
+  if (command === 'migrate') {
+    const message = flagValue('-m', '')
+    if (!message) {
+      console.error('❌ -m <nama> is required for migrate')
+      process.exit(1)
+    }
+    loadDotEnv(process.cwd())
+    const config = await loadConfig(process.cwd())
+    if (!config.tables) {
+      console.error('❌ `tables` is required in dbfreeze.config for migrate. Run `npx dbfreeze generate` first.')
+      process.exit(1)
+    }
+    const { runMigrate } = await import('./index')
+    await runMigrate({
+      adapter: config.adapter,
+      tables: config.tables,
+      dataDir: config.dataDir,
+      message,
+      deferredColumns: config.deferredColumns,
+      batchSize: config.batchSize,
+      log: (m) => console.log(m),
+    })
+    return
+  }
+
+  if (command === 'status') {
+    loadDotEnv(process.cwd())
+    const config = await loadConfig(process.cwd())
+    const { checkStatus, formatStatus } = await import('./index')
+    const result = await checkStatus({
+      adapter: config.adapter,
+      tables: config.tables,
+      dataDir: config.dataDir,
+      deferredColumns: config.deferredColumns,
+      batchSize: config.batchSize,
+      log: (m) => console.log(m),
+    })
+    console.log(formatStatus(result))
+    process.exit(result.ok ? 0 : 1)
+    return
+  }
+
+  if (command === 'catchup') {
+    loadDotEnv(process.cwd())
+    const config = await loadConfig(process.cwd())
+    const { catchup } = await import('./index')
+    const result = await catchup({
+      adapter: config.adapter,
+      tables: config.tables,
+      dataDir: config.dataDir,
+      batchSize: config.batchSize,
+      log: (m) => console.log(m),
+    })
+    return
+  }
+
+  if (command === 'rollback') {
+    const targetName = flagValue('-m', '') || process.argv[3]
+    if (!targetName) {
+      console.error('❌ -m <nama> or positional argument is required for rollback')
+      process.exit(1)
+    }
+    loadDotEnv(process.cwd())
+    const config = await loadConfig(process.cwd())
+    const { rollbackData } = await import('./index')
+    await rollbackData({
+      adapter: config.adapter,
+      tables: config.tables,
+      dataDir: config.dataDir,
+      targetName,
+      batchSize: config.batchSize,
+      log: (m) => console.log(m),
+    })
+    return
+  }
+
   loadDotEnv(process.cwd())
   const config = await loadConfig(process.cwd())
-  const { exportSnapshot, seedFromSnapshot, pushFromFiles, resealManifest } = await import('./index')
+  const { exportSnapshot, seedFromSnapshot, pushFromFiles, resealManifest, commitData } = await import('./index')
   const { formatTarget } = await import('./core/guard')
 
   const target = detectSeedTarget()
@@ -371,6 +520,24 @@ async function main() {
         onlyTables: onlyRaw ? onlyRaw.split(',').map((x) => x.trim()).filter(Boolean) : undefined,
         check: process.argv.includes('--check'),
         force: process.argv.includes('--force'),
+      })
+    } else if (command === 'commit') {
+      const message = flagValue('-m', '')
+      if (!message) {
+        console.error('❌ -m <nama> is required for commit')
+        process.exit(1)
+      }
+      const skipSnapshot = process.argv.includes('--skip-snapshot')
+      await commitData({
+        adapter: config.adapter,
+        tables: config.tables,
+        dataDir: config.dataDir,
+        message,
+        deferredColumns: config.deferredColumns,
+        batchSize: config.batchSize,
+        writeSnapshot: !skipSnapshot,
+        pendingMarker: skipSnapshot,
+        log: (m) => console.log(m),
       })
     } else {
       const dryRun = process.argv.includes('--dry-run')

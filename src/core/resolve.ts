@@ -5,7 +5,6 @@ import { assertSafeFileName } from '../utils'
 
 export const MIGRATION_TABLES = [
   '_prisma_migrations',
-  '__drizzle_migrations',
   'knex_migrations',
   'knex_migrations_lock',
   'schema_migrations',
@@ -47,7 +46,7 @@ export async function resolveTables({ adapter, tables, deferredColumns, exclude,
   }
 
   if (!schema) {
-    throw new Error('`tables` is not set and the adapter cannot read the database structure. Set `tables` in the config, or use createSqlAdapter.')
+    throw new Error('`tables` is not set and the adapter cannot read the database structure. Set `tables` in the config (run `npx dbfreeze generate`).')
   }
 
   const skip = new Set([...MIGRATION_TABLES, ...(exclude ?? [])])

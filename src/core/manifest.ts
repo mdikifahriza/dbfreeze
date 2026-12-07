@@ -5,7 +5,6 @@ export interface ManifestTable {
   rows: number
   sha256: string
   columns: Record<string, string[]>
-  redacted?: string[]
   dbState?: string
 }
 
@@ -14,6 +13,7 @@ export interface Manifest {
   format: 'ndjson'
   dialect?: string
   tables: Record<string, ManifestTable>
+  pending?: boolean
 }
 
 export const MANIFEST_FILE = 'manifest.json'

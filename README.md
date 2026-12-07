@@ -5,8 +5,13 @@ Database snapshot (export/seed) for **Postgres and MySQL**, ORM-agnostic. Dumps 
 integrity verification. The engine does not import Prisma/Drizzle/any driver — it only
 talks through the `SnapshotAdapter` interface.
 
+On top of snapshots, dbfreeze can keep a **tamper-evident change history** of your data
+(`commit` / `rollback` / `verify` / `status`) and adjust snapshots when your Prisma schema changes
+(`schema` / `migrate`). See [Data history](#data-history-commit-rollback-verify-status-catchup) and
+[Schema changes and `migrate`](#schema-changes-and-migrate-prisma).
+
 Intended uses:
-1. Track DB contents during development (commit snapshots to git, restore at any time after testing scrambles the data).
+1. Track DB contents during development (snapshots + per-commit history, restore at any time after testing scrambles the data).
 2. AI can read the DB contents from files, without a DB connection.
 3. Swap freely between ORMs / DB types.
 
@@ -35,7 +40,19 @@ npx dbfreeze doctor                            # check the config, DB connection
 npx dbfreeze push --check                      # test your edits of data/*.ndjson (rolled back, no effect)
 npx dbfreeze push                              # apply your edits of data/*.ndjson + manifest automatically
 npx dbfreeze reseal                            # bring manifest.json in sync with the files (no DB)
-npx dbfreeze seed --dry-run                    # validate only, does not touch the DB
+npx dbfreeze generate                          # (Prisma) write the table list + FK order from schema.prisma
+```
+
+Data history and Prisma schema helpers (`schema` and `migrate` need `tables` in the config; the rest also work in SQL mode):
+
+```bash
+npx dbfreeze commit -m "after seeding users"   # record what changed in the DB since the last snapshot
+npx dbfreeze status                            # are the .ndjson files, the DB and the history in sync?
+npx dbfreeze verify                            # check the hash chain of data-history/
+npx dbfreeze rollback "after seeding users"    # return data to a history entry
+npx dbfreeze catchup                           # finish a `commit --skip-snapshot`
+npx dbfreeze schema [--apply]                  # adapt .ndjson files to a schema.prisma change
+npx dbfreeze migrate -m add_phone              # prisma migrate + adapt data + history + verify
 ```
 
 ## Choose a version
@@ -49,7 +66,7 @@ Are you using a PHP/Laravel project or a JS project?
 
 Both write NDJSON v2 snapshots and are designed to be compatible with each other for the same tables. The Composer version is a Laravel-specific port and does not require Node on the server.
 
-## SQL mode (v0.3): no ORM, tables read from the DB
+## SQL mode: no ORM, tables read from the DB
 
 The source of truth is the database itself, not `schema.prisma` or ORM field names.
 Snapshots use the real SQL table and column names (`created_at`, not `createdAt`), and one adapter
@@ -141,6 +158,7 @@ The table below shows what each engine's types become in the snapshot.
 - The order is: `export` (+ commit) → edit `*.ndjson` → `push --check` → `push`. Do not run `export` after editing files, because `export` rewrites the files from the DB contents and discards your edits.
 - `push` overwrites the table contents in the DB just like `seed`: run `push` (without `--check`) only with the user's explicit approval.
 - Do not commit snapshots containing sensitive data.
+- `commit`, `catchup`, `rollback`, `schema` and `migrate` also change data/files. Run them only when the user asks, and never edit `data-history/` by hand (`verify` detects it). `status`, `verify`, `info` and `doctor` are read-only.
 
 The snapshot format goes up to **version 2**. Version 1 (v0.2) and the v0.1 `.json` can still be read on seed.
 
@@ -148,9 +166,15 @@ The snapshot format goes up to **version 2**. Version 1 (v0.2) and the v0.1 `.js
 
 ```
 data/
-  manifest.json     # row count, sha256, and column types per table
-  users.ndjson      # one row per line, sorted by id
+  manifest.json          # row count, sha256, column types and dbState per table (+ `pending` after commit --skip-snapshot)
+  users.ndjson           # one row per line, sorted by id
   posts.ndjson
+  _schema.json           # DB structure (SQL mode)
+  SCHEMA.md              # the same, readable by humans/AI (SQL mode, skipped by --no-doc)
+  .gitattributes         # keeps LF line endings so checksums stay stable
+  .schema-prisma.json    # baseline for `schema` / `migrate` (Prisma)
+  down/                  # values dropped by `schema --apply` / `migrate`
+  data-history/          # one folder per `commit`: meta.json + ops.ndjson
 ```
 
 - Sorted by `id` (numeric for numbers) → `git diff` shows only the rows that actually changed.
@@ -226,6 +250,72 @@ and break the checksum after a `pull` on Windows.
 Insert note: rows are grouped by the columns they write. A column that is not written in a row is **not** filled with
 `NULL`; the DB uses its default value. Columns that exist in other rows are no longer silently dropped.
 
+## Data history (`commit`, `rollback`, `verify`, `status`, `catchup`)
+
+A snapshot answers "what is in the DB now". The history answers "what changed, and when".
+
+```bash
+npx dbfreeze export                          # 1. baseline snapshot (data/*.ndjson + manifest.json)
+# ... the app / your tests change the DB ...
+npx dbfreeze commit -m "after signup test"   # 2. diff DB vs data/*.ndjson, record the operations, refresh the snapshot
+npx dbfreeze status                          # 3. everything in sync?
+npx dbfreeze rollback "after signup test"    # 4. go back to that entry
+```
+
+| Command | What it does |
+|---|---|
+| `commit -m <name>` | Compares the current DB with the last snapshot in `data/` and writes every `insert` / `update` / `delete` to `data-history/<timestamp>_<slug>/` (`meta.json` + `ops.ndjson`), then rewrites `data/*.ndjson` + `manifest.json`. Writes nothing if nothing changed. |
+| `commit -m <name> --skip-snapshot` | Records the history entry only, leaves the `.ndjson` files alone and marks `manifest.json` as `pending`. Finish it with `catchup`. |
+| `catchup` | Writes `.ndjson` from the DB, refreshes the manifest hashes and clears the `pending` flag. Does nothing when nothing is pending. |
+| `rollback <name>` (or `-m <name>`) | Returns the data to the state *after* entry `<name>` by reversing the operations of every later entry (`insert` → delete, `update` → previous values, `delete` → re-insert). Entries after the target are reported, and the DB tables and `.ndjson` files are rewritten to the target state. |
+| `verify` | Checks the hash chain of `data-history/`: every entry's hash must match its content and its `parent`, so a tampered, deleted or inserted-in-the-middle entry is detected. Exit code 1 on problems. |
+| `status` | Checks that `manifest.json` exists, each `.ndjson` matches its manifest checksum, the DB matches the recorded `dbState`, the history chain is valid, and there are no `pending` changes. Exit code 1 when something is out of sync. |
+
+Details:
+
+- Entry names are the `-m` text; the directory is `<YYYYMMDDTHHMMSS>_<slug>` (slug = lowercase `a-z0-9_`, max 60 chars). `rollback` looks entries up by the exact name you gave to `-m`.
+- Each `meta.json` holds `name`, `timestamp`, `parent` (hash of the previous entry), `hash`, and a per-table `summary` of insert/update/delete counts. `migrate` also stores `prismaMigration`.
+- Rows are matched by primary key (from the DB structure, also for tables without an `id` column), falling back to `id`.
+- Works with or without `tables` in the config: without it, tables and FK order are read from the database (SQL mode).
+- `rollback` rewrites the tables in **one write transaction** in FK-safe order, so a failure leaves the DB untouched, and refreshes `dbState` so `status` is in sync afterwards.
+- Entry timestamps are strictly increasing: two commits in the same second get consecutive seconds, so the chain order never depends on the name.
+- `data-history/` is plain text meant to be committed to git together with `data/`. Never edit it by hand: `verify` will fail.
+
+## Schema changes and `migrate` (Prisma)
+
+When `schema.prisma` changes, existing snapshot files no longer match the new columns.
+`schema` and `migrate` adapt the `.ndjson` files for you.
+
+```bash
+npx dbfreeze schema                  # dry-run: show detected changes and anything blocked
+npx dbfreeze schema --apply          # rewrite data/*.ndjson for the change (default --schema prisma/schema.prisma)
+npx dbfreeze migrate -m add_phone    # the full flow below
+```
+
+`schema` keeps a baseline of the last parsed schema in `data/.schema-prisma.json`. The first run only stores that baseline.
+After that it diffs it against the current `schema.prisma`:
+
+| Change | Handling |
+|---|---|
+| Column added | Filled with its default, or `null` when nullable. **Blocked** when it is `NOT NULL` without a default and the table has rows. |
+| Column removed | Removed from the `.ndjson` rows. Removed values are saved to `data/down/<table>.ndjson`. |
+| Column renamed | Detected as removed + added column with the same type and nullability; the value is moved. |
+| Type changed | Converted only for clear conversions (`Int`↔`BigInt`/`Float`/`Decimal`, `String`→`DateTime`, …). Anything else is **blocked**. |
+| Nullability / default changed | Accepted. |
+| Table added / removed | **Blocked.** Run `prisma migrate` first, then `npx dbfreeze export` to refresh the snapshot. |
+
+`migrate -m <name>` runs these steps in order:
+
+1. Checks the history chain (`verify`).
+2. Runs `prisma migrate dev --create-only --name <name>`.
+3. Adapts the `.ndjson` files to the schema change (same rules as `schema --apply`; blocked changes abort).
+4. Writes a history entry (`commit`, without overwriting the adapted `.ndjson`).
+5. Runs `prisma migrate dev` to apply the migration.
+6. Compares the database against the `.ndjson` files for every table (**M5**, row-set hash on both sides); a mismatch aborts with an error.
+
+`schema` and `migrate` need `tables` in the config (`npx dbfreeze generate`) and the `prisma` CLI in the project.
+The schema reader is a lightweight regex parser, so keep `schema.prisma` in the standard format (`prisma format`).
+
 ## Install
 
 ```bash
@@ -248,6 +338,9 @@ npx dbfreeze init --force               # overwrite an existing config
 ```
 
 - Writes `dbfreeze.config.ts` if the project uses TypeScript/tsx, otherwise `dbfreeze.config.cjs` (no tsx needed).
+- Creates `<dataDir>/.gitattributes` (LF line endings for `*.ndjson`, `manifest.json`, `_schema.json`).
+- Adds `<dataDir>/` to the root `.gitignore`, so snapshots are **untracked by default** (they contain real data).
+  To track snapshots and history in git, remove that line from `.gitignore` — only do that for data that is safe to commit.
 - Warns if the driver, `tsx`, or `DATABASE_URL` is missing.
 - The CLI reads `.env` and `.env.local` automatically (Node >= 20.12); variables that already exist in the environment are not overwritten.
 
@@ -255,7 +348,7 @@ npx dbfreeze init --force               # overwrite an existing config
 
 ```bash
 npm install git+https://github.com/your-username/dbfreeze.git
-npm install ./dbfreeze-0.4.0.tgz      # output of `npm pack`
+npm install ./dbfreeze-1.0.0.tgz      # output of `npm pack`
 ```
 
 ## Using it as a CLI
@@ -305,6 +398,10 @@ Miscellaneous:
 
 ## Via code
 
+Everything the CLI does is exported: `exportSnapshot`, `seedFromSnapshot`, `pushFromFiles`, `resealManifest`,
+`commitData`, `catchup`, `rollbackData`, `verifyHistory`, `readHistoryEntries`, `checkStatus` / `formatStatus`,
+`diffSchemas` / `planSchemaChange` / `applySchemaChange` / `updateSnapshotAfterSchemaChange`, `runMigrate`, `runInit`.
+
 ```ts
 import { createPrismaAdapter, exportSnapshot, seedFromSnapshot } from 'dbfreeze'
 
@@ -341,11 +438,16 @@ Implement `SnapshotAdapter` (see `src/types.ts`): `findMany`, `insertMany`, `upd
 - **Types not supported yet:** `geometry`/`geography` (PostGIS and MySQL alike) and exotic Postgres types whose driver cannot hand them over as text (e.g. arrays of composite types) cause the table to be rejected with a clear message; leave it out with `exclude`. Postgres arrays are only supported same-engine.
 - **No cross-engine arrays**: a Postgres `array` column is written as a text literal in the snapshot; MySQL has no equivalent array type.
 - **MySQL:** tables with circular FKs or self-references fail on `DELETE` during seed unless you use `createMysqlTruncate({ ignoreForeignKeys: true })`.
+- **`schema` and `migrate`** need `tables` in the config and only understand Prisma (`schema.prisma`) and `prisma migrate dev`.
+- **`rollback`** replaces the contents of all tracked tables with the target state: use it on a development database.
+- **Redaction is not included.** Snapshots hold real values; keep sensitive columns out with `exclude` or keep `data/` untracked.
+- Messages printed by the history/schema/migrate commands are partly in Indonesian.
 - The DB structure is cached per adapter instance; create a new adapter after running migrations.
 - ⚠️ The snapshot contents are **real data**. Do not commit them to a repo they should not be in.
 
 ## Test
 
 ```bash
-npm test
+npm test          # node:test via tsx (the test suite lives in the development repo, not in the published package)
+npm run typecheck
 ```
