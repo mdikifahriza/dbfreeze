@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createRequire, registerHooks } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { type Paths, SCHEMA_REL } from './paths'
 import type { Provider, Schema } from './schema'
 
@@ -138,9 +138,38 @@ export function clientEntry(p: Paths, schema: Schema): string {
   return resolve(dirname(p.schema), g.output, `client.${g.ext}`)
 }
 
+const hookedDirs = new Set<string>()
+let hookInstalled = false
+
+function ensureRelativeImportHook(entry: string): void {
+  const dirUrl = pathToFileURL(dirname(entry)).href + '/'
+  if (hookedDirs.has(dirUrl)) return
+  hookedDirs.add(dirUrl)
+  if (hookInstalled || typeof registerHooks !== 'function') return
+  hookInstalled = true
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL && specifier.startsWith('.')) {
+        for (const prefix of hookedDirs) {
+          if (!context.parentURL.startsWith(prefix)) continue
+          const base = resolve(dirname(fileURLToPath(context.parentURL)), specifier)
+          for (const cand of [base, `${base}.ts`, `${base}.mts`, `${base}.js`, join(base, 'index.ts'), join(base, 'index.js')]) {
+            if (existsSync(cand) && statSync(cand).isFile()) {
+              return { url: pathToFileURL(cand).href, shortCircuit: true }
+            }
+          }
+          break
+        }
+      }
+      return next(specifier, context)
+    },
+  })
+}
+
 export async function openClient(p: Paths, schema: Schema, url: string): Promise<Client> {
   const entry = clientEntry(p, schema)
   if (!existsSync(entry)) throw new Error(`${entry} does not exist. Run \`npx prisma generate\``)
+  ensureRelativeImportHook(entry)
   const adapter = await createAdapter(p, schema.provider, url)
   const mod: any = await import(pathToFileURL(entry).href)
   return { prisma: new mod.PrismaClient({ adapter }), Prisma: mod.Prisma, provider: schema.provider }

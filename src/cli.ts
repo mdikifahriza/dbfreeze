@@ -26,19 +26,19 @@ const INTRO = `dbfreeze v${VERSION} — database snapshot CLI for Prisma 7.10.1
 const HELP = `dbfreeze v${VERSION} — database snapshots for Prisma 7.10.1
 
   dbfreeze init [--yes]                 create config, install adapter, update .gitignore
-  dbfreeze info [--tables a,b]          check setup, DB connection, and table row counts
-  dbfreeze export [--tables a,b]        write all or selected tables to ndjson
+  dbfreeze info [--tables a b]          check setup, DB connection, and table row counts
+  dbfreeze export [--tables a b]        write all or selected tables to ndjson
   dbfreeze commit -m <name>             save data + schema + migrations to history
   dbfreeze log                          list commits
   dbfreeze rm <name...> [-y|--yes]      remove specific commit(s) from history
   dbfreeze rm -b <name> [-y|--yes]      remove all commits before <name>
   dbfreeze rm -o [-y|--yes]             remove all commits except the latest
-  dbfreeze diff [a] [b]                 [--schema] [--data] [--stat] [--tables a,b] [--limit N]
+  dbfreeze diff [a] [b]                 [--schema] [--data] [--stat] [--tables a b] [--limit N]
   dbfreeze checkout <name> [--force]    restore local files to a commit (database is not touched)
   dbfreeze migrate -m <name>            prisma migrate dev --create-only + adjust ndjson
   dbfreeze push [--reset --yes]         sync database STRUCTURE (migrate deploy / migrate reset)
-  dbfreeze seed --yes [--tables a,b]    empty tables, then load DATA from ndjson
-  dbfreeze seed --check [--tables a,b]  validate ndjson and print insert order (no DB)
+  dbfreeze seed --yes [--tables a b]    empty tables, then load DATA from ndjson
+  dbfreeze seed --check [--tables a b]  validate ndjson and print insert order (no DB)
   dbfreeze seed --dry-run [--tables ..] run seed in a DB transaction, then roll back
   dbfreeze reset [-y|--yes]             empty data/ and restore config.json to defaults (library stays)
   dbfreeze purge [-y|--yes]             remove prisma/dbfreeze/ and its .gitignore line (y/n confirmation)
@@ -48,26 +48,51 @@ const HELP = `dbfreeze v${VERSION} — database snapshots for Prisma 7.10.1
 `
 
 const BOOLEAN = new Set(['yes', 'reset', 'force', 'stat', 'schema', 'data', 'help', 'older', 'version', 'check', 'dry-run'])
+const MULTI = new Set(['tables'])
 const SHORT: Record<string, string> = { m: 'm', y: 'yes', h: 'help', b: 'before', o: 'older', v: 'version' }
+
+function isFlag(a: string): boolean {
+  return a === '--' || a.startsWith('--') || (a.startsWith('-') && a.length === 2)
+}
 
 function parse(argv: string[]) {
   const flags: Record<string, string | boolean> = {}
   const args: string[] = []
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
+    if (a === '--') {
+      args.push(...argv.slice(i + 1))
+      break
+    }
     if (a.startsWith('--') || (a.startsWith('-') && a.length === 2)) {
       const eq = a.indexOf('=')
       const raw = a.startsWith('--') ? (eq > 0 ? a.slice(2, eq) : a.slice(2)) : SHORT[a.slice(1)]
       if (!raw) throw new Error(`Unknown flag: ${a}`)
-      if (BOOLEAN.has(raw)) flags[raw] = true
-      else if (eq > 0) flags[raw] = a.slice(eq + 1)
-      else if (i + 1 < argv.length) flags[raw] = argv[++i]
-      else throw new Error(`Flag ${a} requires a value`)
+      if (BOOLEAN.has(raw)) {
+        flags[raw] = true
+      } else if (MULTI.has(raw)) {
+        const vals: string[] = []
+        if (eq > 0) vals.push(a.slice(eq + 1))
+        while (i + 1 < argv.length && !isFlag(argv[i + 1])) vals.push(argv[++i])
+        if (!vals.some((v) => v.trim() !== '')) throw new Error(`Flag ${a} requires a value`)
+        const prev = typeof flags[raw] === 'string' ? [flags[raw] as string] : []
+        flags[raw] = [...prev, ...vals].join(',')
+      } else if (eq > 0) {
+        flags[raw] = a.slice(eq + 1)
+      } else if (i + 1 < argv.length) {
+        flags[raw] = argv[++i]
+      } else {
+        throw new Error(`Flag ${a} requires a value`)
+      }
     } else {
       args.push(a)
     }
   }
   return { flags, args }
+}
+
+function noArgs(cmd: string, args: string[]): void {
+  if (args.length > 0) throw new Error(`Unexpected argument(s) for ${cmd}: ${args.join(' ')}`)
 }
 
 async function main(): Promise<void> {
@@ -90,33 +115,45 @@ async function main(): Promise<void> {
 
   switch (cmd) {
     case 'init':
+      noArgs(cmd, args)
       return initCommand({ yes: bool('yes') })
     case 'info':
+      noArgs(cmd, args)
       return infoCommand({ tables: str('tables') })
     case 'export':
+      noArgs(cmd, args)
       return exportCommand({ tables: str('tables') })
     case 'commit':
+      noArgs(cmd, args)
       return commitCommand(str('m') ?? undefined)
     case 'log':
+      noArgs(cmd, args)
       return logCommand()
     case 'rm':
       return rmCommand(args, { before: str('before'), older: bool('older'), yes: bool('yes') })
     case 'diff': {
+      if (args.length > 2) throw new Error(`Unexpected argument(s) for diff: ${args.slice(2).join(' ')}`)
       const limit = str('limit') === null ? 20 : Number(str('limit'))
       if (!Number.isInteger(limit) || limit < 0) throw new Error('--limit must be an integer >= 0')
       return diffCommand(args, { tables: str('tables'), schema: bool('schema'), data: bool('data'), stat: bool('stat'), limit })
     }
     case 'checkout':
+      if (args.length > 1) throw new Error(`Unexpected argument(s) for checkout: ${args.slice(1).join(' ')}`)
       return checkoutCommand(args[0], { force: bool('force') })
     case 'migrate':
+      noArgs(cmd, args)
       return migrateCommand(str('m') ?? undefined)
     case 'push':
+      noArgs(cmd, args)
       return pushCommand({ reset: bool('reset'), yes: bool('yes') })
     case 'seed':
+      noArgs(cmd, args)
       return seedCommand({ yes: bool('yes'), tables: str('tables'), check: bool('check'), dryRun: bool('dry-run') })
     case 'reset':
+      noArgs(cmd, args)
       return resetCommand({ yes: bool('yes') })
     case 'purge':
+      noArgs(cmd, args)
       return purgeCommand({ yes: bool('yes') })
     default:
       throw new Error(`Unknown command: ${cmd}\n\n${HELP}`)

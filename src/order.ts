@@ -25,6 +25,7 @@ export function plan(models: Model[], all: Map<string, Model>): Plan {
       const other = all.get(f.type)
       const back = (other ? other.fields : []).find(
         (g) =>
+          !(other?.name === m.name && g.name === f.name) &&
           g.kind === 'relation' &&
           g.isList &&
           g.type === m.name &&
