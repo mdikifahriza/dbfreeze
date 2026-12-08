@@ -45,15 +45,15 @@ export async function exportCommand(flags: { tables: string | null } = { tables:
   const partial = flags.tables !== null
   if (partial) {
     const names = [...new Set(flags.tables!.split(',').map((s) => s.trim()).filter(Boolean))]
-    if (names.length === 0) throw new Error('--tables requires at least one model name')
+    if (names.length === 0) throw new Error('Partial export requires at least one model name')
     for (const n of names) {
-      if (!byName.has(n)) throw new Error(`--tables: model "${n}" does not exist or is excluded`)
+      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist or is excluded`)
     }
     if (!existsSync(p.baseline)) {
-      throw new Error('No existing snapshot found. Run `dbfreeze export` without --tables first')
+      throw new Error('No existing snapshot found. Run full `dbfreeze export` first')
     }
     if (!sameFile(p.baseline, p.schema)) {
-      throw new Error('schema.prisma changed since the last export/migrate. Run `dbfreeze migrate` or `dbfreeze export` without --tables first')
+      throw new Error('schema.prisma changed since the last export/migrate. Run `dbfreeze migrate` or full `dbfreeze export` first')
     }
     targets = names.map((n) => byName.get(n)!)
   }

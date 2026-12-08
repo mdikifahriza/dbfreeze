@@ -61,13 +61,13 @@ export async function infoCommand(flags: { tables: string | null }): Promise<voi
 
   if (flags.tables !== null) {
     const names = [...new Set(flags.tables.split(',').map((s) => s.trim()).filter(Boolean))]
-    if (names.length === 0) throw new Error('--tables requires at least one model name')
+    if (names.length === 0) throw new Error('Table filter requires at least one model name')
     const cfg = readConfig(p)
     const schema = loadSchema(p)
     const models = activeModels(schema, cfg.exclude)
     const byName = new Map(models.map((m) => [m.name, m]))
     for (const n of names) {
-      if (!byName.has(n)) throw new Error(`--tables: model "${n}" does not exist or is excluded`)
+      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist or is excluded`)
     }
     const url = await readDatabaseUrl(p)
     console.log(`Target: ${describeTarget(url)}`)

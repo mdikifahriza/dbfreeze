@@ -116,7 +116,7 @@ describe('module: seed-validate', () => {
       setupSeedProject(dir, pgSchema, { User: '', Post: '' }, { exclude: ['ExcludedAudit'] })
       await assert.rejects(
         () => seedCommand({ yes: false, tables: 'User', check: true, dryRun: false }),
-        /Post references User\. Include Post in --tables/,
+        /Post references User\. Include Post as well/,
       )
     })
 

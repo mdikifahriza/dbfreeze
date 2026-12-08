@@ -25,8 +25,9 @@ describe('module: history.ts', () => {
     await withTempDir(async (dir) => {
       seedWorking(dir, schema1, { User: '{"id":1,"name":"Alice"}\n' })
 
-      await assert.rejects(() => commitCommand(undefined), /Use -m <name>/)
-      await assert.rejects(() => commitCommand('bad/name'), /Use -m <name>/)
+      await assert.rejects(() => commitCommand(undefined), /Use `dbfreeze commit <name>`/)
+      await assert.rejects(() => commitCommand('bad/name'), /Use `dbfreeze commit <name>`/)
+      await assert.rejects(() => commitCommand('trailing.'), /Use `dbfreeze commit <name>`/)
 
       // Dirty schema relative to _schema.prisma
       writeFileSync(join(dir, 'prisma', 'schema.prisma'), schema2)
@@ -48,9 +49,14 @@ describe('module: history.ts', () => {
       assert.ok(meta.files['User.ndjson.gz'])
       assert.ok(meta.files['_schema.prisma'])
 
+      await captureConsole(() => commitCommand('safe point 1'))
+      assert.equal(existsSync(join(dir, 'prisma', 'dbfreeze', 'history', 'safe point 1', 'meta.json')), true)
+      await captureConsole(() => checkoutCommand('safe point 1', { force: false }))
+
       const { logs } = await captureConsole(() => logCommand())
-      assert.equal(logs.length, 1)
+      assert.equal(logs.length, 2)
       assert.match(logs[0], /^v1\s+\d{4}-\d{2}-\d{2}T/)
+      assert.match(logs[1], /^safe point 1\s+\d{4}-\d{2}-\d{2}T/)
     })
   })
 

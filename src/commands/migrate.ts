@@ -165,7 +165,7 @@ async function transform(file: string, step: Step, write: boolean): Promise<void
 
 export async function migrateCommand(name: string | undefined): Promise<void> {
   const p = paths()
-  if (!name || !NAME.test(name)) throw new Error('Use -m <name> (letters, numbers, underscores, hyphens)')
+  if (!name || !NAME.test(name)) throw new Error('Use `dbfreeze migrate <name>` (letters, numbers, underscores, hyphens)')
   if (!existsSync(p.baseline)) throw new Error('No data yet. Run `dbfreeze export` first')
 
   const exclude = new Set(readConfig(p).exclude)
@@ -230,5 +230,5 @@ export async function migrateCommand(name: string | undefined): Promise<void> {
   copyFileSync(p.schema, p.baseline)
 
   console.log(created.length > 0 ? `Migration created: ${created.join(', ')}` : 'No schema changes')
-  console.log('Remote database is not touched. Run `dbfreeze commit -m <name>`, then `dbfreeze push`.')
+  console.log('Remote database is not touched. Run `dbfreeze commit <name>`, then `dbfreeze push`.')
 }

@@ -163,11 +163,11 @@ export async function seedCommand(flags: {
   if (flags.tables) {
     selected = new Set(flags.tables.split(',').map((s) => s.trim()).filter(Boolean))
     for (const n of selected) {
-      if (!byName.has(n)) throw new Error(`--tables: model "${n}" does not exist or is excluded`)
+      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist or is excluded`)
     }
     for (const e of pl.edges) {
       if (selected.has(e.to) && !selected.has(e.from)) {
-        throw new Error(`${e.from} references ${e.to}. Include ${e.from} in --tables so it is not deleted by cascade or blocked by FK`)
+        throw new Error(`${e.from} references ${e.to}. Include ${e.from} as well so it is not deleted by cascade or blocked by FK`)
       }
     }
   }

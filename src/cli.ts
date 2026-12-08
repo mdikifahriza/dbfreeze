@@ -25,21 +25,21 @@ const INTRO = `dbfreeze v${VERSION} — database snapshot CLI for Prisma 7.10.1
 
 const HELP = `dbfreeze v${VERSION} — database snapshots for Prisma 7.10.1
 
-  dbfreeze init [--yes]                 create config, install adapter, update .gitignore
-  dbfreeze info [--tables a b]          check setup, DB connection, and table row counts
-  dbfreeze export [--tables a b]        write all or selected tables to ndjson
-  dbfreeze commit -m <name>             save data + schema + migrations to history
+  dbfreeze init [-y|--yes]              create config, install adapter, update .gitignore
+  dbfreeze info [tables...]             check setup, DB connection, and table row counts
+  dbfreeze export [tables...]           write all or selected tables to ndjson
+  dbfreeze commit <name>                save data + schema + migrations to history
   dbfreeze log                          list commits
   dbfreeze rm <name...> [-y|--yes]      remove specific commit(s) from history
   dbfreeze rm -b <name> [-y|--yes]      remove all commits before <name>
   dbfreeze rm -o [-y|--yes]             remove all commits except the latest
   dbfreeze diff [a] [b]                 [--schema] [--data] [--stat] [--tables a b] [--limit N]
   dbfreeze checkout <name> [--force]    restore local files to a commit (database is not touched)
-  dbfreeze migrate -m <name>            prisma migrate dev --create-only + adjust ndjson
-  dbfreeze push [--reset --yes]         sync database STRUCTURE (migrate deploy / migrate reset)
-  dbfreeze seed --yes [--tables a b]    empty tables, then load DATA from ndjson
-  dbfreeze seed --check [--tables a b]  validate ndjson and print insert order (no DB)
-  dbfreeze seed --dry-run [--tables ..] run seed in a DB transaction, then roll back
+  dbfreeze migrate <name>               prisma migrate dev --create-only + adjust ndjson
+  dbfreeze push [--reset -y|--yes]      sync database STRUCTURE (migrate deploy / migrate reset)
+  dbfreeze seed [tables...] --yes       empty tables, then load DATA from ndjson
+  dbfreeze seed [tables...] --check     validate ndjson and print insert order (no DB)
+  dbfreeze seed [tables...] --dry-run   run seed in a DB transaction, then roll back
   dbfreeze reset [-y|--yes]             empty data/ and restore config.json to defaults (library stays)
   dbfreeze purge [-y|--yes]             remove prisma/dbfreeze/ and its .gitignore line (y/n confirmation)
   dbfreeze version [-v|--version]       show dbfreeze version
@@ -49,7 +49,7 @@ const HELP = `dbfreeze v${VERSION} — database snapshots for Prisma 7.10.1
 
 const BOOLEAN = new Set(['yes', 'reset', 'force', 'stat', 'schema', 'data', 'help', 'older', 'version', 'check', 'dry-run'])
 const MULTI = new Set(['tables'])
-const SHORT: Record<string, string> = { m: 'm', y: 'yes', h: 'help', b: 'before', o: 'older', v: 'version' }
+const SHORT: Record<string, string> = { y: 'yes', h: 'help', b: 'before', o: 'older', v: 'version' }
 
 function isFlag(a: string): boolean {
   return a === '--' || a.startsWith('--') || (a.startsWith('-') && a.length === 2)
@@ -95,6 +95,11 @@ function noArgs(cmd: string, args: string[]): void {
   if (args.length > 0) throw new Error(`Unexpected argument(s) for ${cmd}: ${args.join(' ')}`)
 }
 
+function tableArg(args: string[]): string | null {
+  const list = args.flatMap((a) => a.split(',')).map((s) => s.trim()).filter(Boolean)
+  return list.length > 0 ? list.join(',') : null
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2)
   if (!cmd) {
@@ -118,14 +123,13 @@ async function main(): Promise<void> {
       noArgs(cmd, args)
       return initCommand({ yes: bool('yes') })
     case 'info':
-      noArgs(cmd, args)
-      return infoCommand({ tables: str('tables') })
+      if (str('tables') !== null) throw new Error('Unknown flag for info: --tables (pass table names directly: dbfreeze info User Post)')
+      return infoCommand({ tables: tableArg(args) })
     case 'export':
-      noArgs(cmd, args)
-      return exportCommand({ tables: str('tables') })
+      if (str('tables') !== null) throw new Error('Unknown flag for export: --tables (pass table names directly: dbfreeze export User Post)')
+      return exportCommand({ tables: tableArg(args) })
     case 'commit':
-      noArgs(cmd, args)
-      return commitCommand(str('m') ?? undefined)
+      return commitCommand(args.length > 0 ? args.join(' ') : undefined)
     case 'log':
       noArgs(cmd, args)
       return logCommand()
@@ -138,17 +142,15 @@ async function main(): Promise<void> {
       return diffCommand(args, { tables: str('tables'), schema: bool('schema'), data: bool('data'), stat: bool('stat'), limit })
     }
     case 'checkout':
-      if (args.length > 1) throw new Error(`Unexpected argument(s) for checkout: ${args.slice(1).join(' ')}`)
-      return checkoutCommand(args[0], { force: bool('force') })
+      return checkoutCommand(args.length > 0 ? args.join(' ') : undefined, { force: bool('force') })
     case 'migrate':
-      noArgs(cmd, args)
-      return migrateCommand(str('m') ?? undefined)
+      return migrateCommand(args.length > 0 ? args.join('_') : undefined)
     case 'push':
       noArgs(cmd, args)
       return pushCommand({ reset: bool('reset'), yes: bool('yes') })
     case 'seed':
-      noArgs(cmd, args)
-      return seedCommand({ yes: bool('yes'), tables: str('tables'), check: bool('check'), dryRun: bool('dry-run') })
+      if (str('tables') !== null) throw new Error('Unknown flag for seed: --tables (pass table names directly: dbfreeze seed User Post --yes)')
+      return seedCommand({ yes: bool('yes'), tables: tableArg(args), check: bool('check'), dryRun: bool('dry-run') })
     case 'reset':
       noArgs(cmd, args)
       return resetCommand({ yes: bool('yes') })

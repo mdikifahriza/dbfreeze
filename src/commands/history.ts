@@ -20,7 +20,7 @@ import { createGunzip, createGzip } from 'node:zlib'
 import { sameDataTree, sameFile, sameTree } from '../lib/tree'
 import { type Paths, paths } from '../paths'
 
-const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const NAME = /^[A-Za-z0-9](?:[A-Za-z0-9 ._-]*[A-Za-z0-9_-])?$/
 
 interface Meta {
   name: string
@@ -84,9 +84,12 @@ export function commitDir(p: Paths, name: string): string {
 
 export async function commitCommand(name: string | undefined): Promise<void> {
   const p = paths()
-  if (!name || !NAME.test(name)) throw new Error('Use -m <name> (letters, numbers, dots, underscores, hyphens)')
-  const dir = join(p.history, name)
-  if (existsSync(dir)) throw new Error(`Commit "${name}" already exists`)
+  const trimmed = name?.trim()
+  if (!trimmed || !NAME.test(trimmed)) {
+    throw new Error('Use `dbfreeze commit <name>` (letters, numbers, spaces, dots, underscores, hyphens)')
+  }
+  const dir = join(p.history, trimmed)
+  if (existsSync(dir)) throw new Error(`Commit "${trimmed}" already exists`)
   if (!existsSync(p.baseline)) throw new Error('No data yet. Run `dbfreeze export` first')
   if (!sameFile(p.baseline, p.schema)) {
     throw new Error('schema.prisma changed since the last export/migrate. Run `dbfreeze migrate` or `dbfreeze export` first')
@@ -113,13 +116,13 @@ export async function commitCommand(name: string | undefined): Promise<void> {
     }
     copyFileSync(p.schema, join(tmp, 'schema.prisma'))
     if (existsSync(p.migrations)) cpSync(p.migrations, join(tmp, 'migrations'), { recursive: true })
-    const meta: Meta = { name, createdAt: new Date().toISOString(), files }
+    const meta: Meta = { name: trimmed, createdAt: new Date().toISOString(), files }
     writeFileSync(join(tmp, 'meta.json'), JSON.stringify(meta, null, 2) + '\n')
     renameSync(tmp, dir)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
-  console.log(`Commit "${name}" created`)
+  console.log(`Commit "${trimmed}" created`)
 }
 
 export function logCommand(): void {
