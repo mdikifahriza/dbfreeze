@@ -1,16 +1,15 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { checkColumns } from '../check'
 import { decodeRow } from '../codec'
 import { readNdjson } from '../lib/ndjson'
 import { plan } from '../order'
 import { paths } from '../paths'
-import { assertStructureMatches, describeTarget, openClient, readConfig, readDatabaseUrl } from '../runtime'
-import { type Field, type Key, type Model, type Schema, activeModels, keyWhere, loadSchema, lowerFirst, parseSchema, scalarFields } from '../schema'
+import { assertStructureMatches, describeTarget, openClient, readDatabaseUrl } from '../runtime'
+import { type Field, type Key, type Model, type Schema, activeModels, keyWhere, loadSchema, lowerFirst, scalarFields } from '../schema'
 
 const MAX_ERRORS = 25
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
-
-class DryRunRollback extends Error {}
 
 function validateScalar(m: Model, f: Field, v: unknown, line: number, schema: Schema, errors: string[]): void {
   if (f.kind === 'enum') {
@@ -116,70 +115,37 @@ async function validateFile(m: Model, file: string, schema: Schema, errors: stri
   return count
 }
 
-function warnCrossDb(baselinePath: string, schema: Schema): void {
-  if (!existsSync(baselinePath)) return
-  let baseline: Schema
-  try {
-    baseline = parseSchema(readFileSync(baselinePath, 'utf8'))
-  } catch {
-    return
-  }
-  if (baseline.provider === schema.provider) return
-  console.warn(`Warning: snapshot was exported from "${baseline.provider}", while target schema uses "${schema.provider}".`)
-  if (schema.provider === 'postgresql') {
-    console.warn('  Check for case-sensitive foreign keys and recreate prisma/migrations/ for postgresql if needed.')
-  } else if (schema.provider === 'mysql') {
-    console.warn('  Check for case-insensitive @unique conflicts and unsupported scalar arrays.')
-  } else {
-    console.warn('  Check for unsupported scalar arrays and SQLite dialect differences.')
-  }
-  console.warn('  Tip: run "dbfreeze seed --dry-run" first to verify DB constraints in a rolled-back transaction.')
-}
-
 const quote = (s: string) => `"${s.replace(/"/g, '""')}"`
 const lit = (s: string) => `'${s.replace(/'/g, "''")}'`
 
-export async function seedCommand(flags: {
-  yes: boolean
-  tables: string | null
-  check: boolean
-  dryRun: boolean
-}): Promise<void> {
-  if (flags.check && flags.dryRun) throw new Error('Specify only one of --check or --dry-run')
-  if (!flags.check && !flags.dryRun && !flags.yes) {
-    throw new Error('seed clears table contents in the target database. Pass --yes')
-  }
+const reason = (e: unknown) => (e instanceof Error ? e.message : String(e)).trim().split('\n').filter(Boolean).slice(-4).join('\n')
 
+export async function seedCommand(flags: { tables: string | null; check: boolean }): Promise<void> {
   const p = paths()
-  const cfg = readConfig(p)
   const schema = loadSchema(p)
-  const models = activeModels(schema, cfg.exclude)
+  const models = activeModels(schema)
   const pl = plan(models, schema.models)
   const byName = new Map(models.map((m) => [m.name, m]))
-
-  warnCrossDb(p.baseline, schema)
 
   let selected = new Set(pl.order)
   if (flags.tables) {
     selected = new Set(flags.tables.split(',').map((s) => s.trim()).filter(Boolean))
     for (const n of selected) {
-      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist or is excluded`)
+      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist`)
     }
     for (const e of pl.edges) {
       if (selected.has(e.to) && !selected.has(e.from)) {
-        throw new Error(`${e.from} references ${e.to}. Include ${e.from} as well so it is not deleted by cascade or blocked by FK`)
+        throw new Error(`${e.from} references ${e.to}. Include ${e.from} in --tables as well`)
       }
     }
   }
   const order = pl.order.filter((n) => selected.has(n))
 
-  for (const other of schema.models.values()) {
-    if (byName.has(other.name)) continue
-    for (const f of other.fields) {
-      if (f.kind === 'relation' && f.relation && f.relation.fields.length > 0 && selected.has(f.type)) {
-        console.warn(`Warning: excluded model "${other.name}" references "${f.type}"; deleteMany may fail if "${other.name}" has rows in the database.`)
-      }
-    }
+  const mismatch = await checkColumns(p.data, order.map((n) => byName.get(n)!), !flags.tables)
+  if (mismatch.length > 0) throw new Error(`ndjson does not match schema.prisma:\n${mismatch.join('\n')}`)
+  if (flags.check) {
+    console.log(`OK: tables and columns match (${order.length} table(s))`)
+    return
   }
 
   for (const n of order) {
@@ -189,110 +155,117 @@ export async function seedCommand(flags: {
     }
   }
 
-  const file = (n: string) => join(p.data, `${n}.ndjson`)
-  const errors: string[] = []
-  const plannedCounts = new Map<string, number>()
-  for (const n of order) {
-    plannedCounts.set(n, await validateFile(byName.get(n)!, file(n), schema, errors))
-    if (errors.length >= MAX_ERRORS) break
-  }
-  if (errors.length > 0) throw new Error(`Invalid ndjson:\n${errors.join('\n')}`)
-
-  if (flags.check) {
-    console.log('Seed check (offline validation only; database was not touched):')
-    console.log('Insert order:')
-    for (const n of order) {
-      const def = pl.deferred.get(n)
-      const note = def && def.size > 0 ? ` (deferred: ${[...def].join(', ')})` : ''
-      console.log(`  ${n}: ${plannedCounts.get(n)} row(s)${note}`)
-    }
-    console.log('All ndjson files are valid.')
-    return
-  }
-
   const url = await readDatabaseUrl(p)
   console.log(`Target: ${describeTarget(url)}`)
   assertStructureMatches(p)
 
   const { prisma, Prisma, provider } = await openClient(p, schema, url)
   const paramLimit = provider === 'sqlite' ? 900 : 30000
-  try {
-    await prisma.$transaction(
-      async (tx: any) => {
-        const d = (n: string) => tx[lowerFirst(n)]
+  const file = (n: string) => join(p.data, `${n}.ndjson`)
+  const d = (n: string) => prisma[lowerFirst(n)]
 
-        for (const n of order) {
-          const cols = pl.deferred.get(n)
-          if (cols && cols.size > 0) {
-            await d(n).updateMany({ data: Object.fromEntries([...cols].map((c) => [c, null])) })
-          }
-        }
-        for (const n of [...order].reverse()) await d(n).deleteMany({})
-
-        const later: { n: string; where: Record<string, unknown>; data: Record<string, unknown> }[] = []
-        const counts = new Map<string, number>()
-        for (const n of order) {
-          const m = byName.get(n)!
-          const cols = pl.deferred.get(n) ?? new Set<string>()
-          const size = Math.max(1, Math.min(1000, Math.floor(paramLimit / Math.max(1, scalarFields(m).length))))
-          let batch: Record<string, unknown>[] = []
-          let total = 0
-          const flush = async () => {
-            if (batch.length === 0) return
-            await d(n).createMany({ data: batch })
-            total += batch.length
-            batch = []
-          }
-          for await (const { row } of readNdjson(file(n))) {
-            const data = decodeRow(m, row, Prisma)
-            if (cols.size > 0) {
-              const patch: Record<string, unknown> = {}
-              for (const c of cols) if (data[c] !== null && data[c] !== undefined) patch[c] = data[c]
-              if (Object.keys(patch).length > 0) later.push({ n, where: keyWhere(m, data), data: patch })
-              for (const c of cols) data[c] = null
-            }
-            batch.push(data)
-            if (batch.length >= size) await flush()
-          }
-          await flush()
-          counts.set(n, total)
-        }
-
-        for (const l of later) await d(l.n).update({ where: l.where, data: l.data })
-
-        for (const n of order) {
-          const c = await d(n).count()
-          if (c !== counts.get(n)) throw new Error(`${n}: row count ${c} does not match ndjson (${counts.get(n)})`)
-        }
-
-        if (!flags.dryRun && provider === 'postgresql') {
-          for (const n of order) {
-            const m = byName.get(n)!
-            for (const f of scalarFields(m)) {
-              if (f.default !== 'autoincrement()') continue
-              const t = quote(m.table)
-              const col = f.map ?? f.name
-              const c = quote(col)
-              await tx.$queryRawUnsafe(
-                `SELECT setval(pg_get_serial_sequence(${lit(t)}, ${lit(col)}), COALESCE((SELECT MAX(${c}) FROM ${t}), 1), (SELECT MAX(${c}) IS NOT NULL FROM ${t}))`,
-              )
-            }
-          }
-        }
-
-        for (const n of order) console.log(`${n}: ${counts.get(n)} row(s)`)
-        if (flags.dryRun) throw new DryRunRollback()
-      },
-      { timeout: 3_600_000, maxWait: 60_000 },
-    )
-  } catch (err) {
-    if (err instanceof DryRunRollback) {
-      console.log('Dry run completed — transaction rolled back, database was not modified.')
+  const truncate = async () => {
+    if (order.length === 0) return
+    if (provider === 'postgresql') {
+      await prisma.$executeRawUnsafe(`TRUNCATE TABLE ${order.map((n) => quote(byName.get(n)!.table)).join(', ')} RESTART IDENTITY`)
       return
     }
-    throw err
+    for (const n of order) {
+      const cols = pl.deferred.get(n)
+      if (cols && cols.size > 0) await d(n).updateMany({ data: Object.fromEntries([...cols].map((c) => [c, null])) })
+    }
+    for (const n of [...order].reverse()) await d(n).deleteMany({})
+  }
+
+  let at = ''
+  try {
+    await truncate()
+    const later: { n: string; line: number; where: Record<string, unknown>; data: Record<string, unknown> }[] = []
+    const counts = new Map<string, number>()
+    for (const n of order) {
+      const m = byName.get(n)!
+      const cols = pl.deferred.get(n) ?? new Set<string>()
+      const size = Math.max(1, Math.min(1000, Math.floor(paramLimit / Math.max(1, scalarFields(m).length))))
+      let batch: { line: number; data: Record<string, unknown> }[] = []
+      let total = 0
+      const flush = async () => {
+        if (batch.length === 0) return
+        try {
+          await d(n).createMany({ data: batch.map((b) => b.data) })
+        } catch (err) {
+          // Ulangi satu per satu untuk menemukan barisnya. Tabel akan di-truncate lagi.
+          for (const b of batch) {
+            at = `${n} line ${b.line}`
+            await d(n).createMany({ data: [b.data] })
+          }
+          at = n
+          throw err
+        }
+        total += batch.length
+        batch = []
+      }
+      at = n
+      for await (const { row, line } of readNdjson(file(n))) {
+        at = `${n} line ${line}`
+        const data = decodeRow(m, row, Prisma)
+        if (cols.size > 0) {
+          const patch: Record<string, unknown> = {}
+          for (const c of cols) if (data[c] !== null && data[c] !== undefined) patch[c] = data[c]
+          if (Object.keys(patch).length > 0) later.push({ n, line, where: keyWhere(m, data), data: patch })
+          for (const c of cols) data[c] = null
+        }
+        batch.push({ line, data })
+        at = n
+        if (batch.length >= size) await flush()
+      }
+      await flush()
+      counts.set(n, total)
+    }
+
+    for (const l of later) {
+      at = `${l.n} line ${l.line}`
+      await d(l.n).update({ where: l.where, data: l.data })
+    }
+
+    if (provider === 'postgresql') {
+      for (const n of order) {
+        at = n
+        const m = byName.get(n)!
+        for (const f of scalarFields(m)) {
+          if (f.default !== 'autoincrement()') continue
+          const t = quote(m.table)
+          const col = f.map ?? f.name
+          const c = quote(col)
+          await prisma.$queryRawUnsafe(
+            `SELECT setval(pg_get_serial_sequence(${lit(t)}, ${lit(col)}), COALESCE((SELECT MAX(${c}) FROM ${t}), 1), (SELECT MAX(${c}) IS NOT NULL FROM ${t}))`,
+          )
+        }
+      }
+    }
+
+    for (const n of order) console.log(`${n}: ${counts.get(n)} row(s)`)
+    console.log('Seed completed')
+  } catch (err) {
+    let after = 'Tables were truncated again. Fix the ndjson, then run seed again.'
+    try {
+      await truncate()
+    } catch (e) {
+      after = `Truncate after the error ALSO failed, tables may be partially filled: ${reason(e)}`
+    }
+    // Penjelasan nilai yang salah (tipe, null, enum, id dobel) dari isi ndjson.
+    const details: string[] = []
+    for (const n of order) {
+      if (!existsSync(file(n))) continue
+      try {
+        await validateFile(byName.get(n)!, file(n), schema, details)
+      } catch (e) {
+        details.push(reason(e))
+      }
+      if (details.length >= MAX_ERRORS) break
+    }
+    const what = details.length > 0 ? details.join('\n') : `${at}: ${reason(err)}`
+    throw new Error(`seed failed\n${what}\n${after}`)
   } finally {
     await prisma.$disconnect()
   }
-  console.log('Seed completed')
 }

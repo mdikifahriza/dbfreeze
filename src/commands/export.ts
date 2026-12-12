@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { encodeRow } from '../codec'
 import { sameFile } from '../lib/tree'
 import { paths } from '../paths'
-import { openClient, readConfig, readDatabaseUrl } from '../runtime'
+import { openClient, readDatabaseUrl } from '../runtime'
 import { type Model, activeModels, loadSchema, lowerFirst } from '../schema'
 
 const BATCH = 5000
@@ -36,9 +36,8 @@ async function withSnapshotRead<T>(prisma: any, provider: string, fn: (reader: a
 
 export async function exportCommand(flags: { tables: string | null } = { tables: null }): Promise<void> {
   const p = paths()
-  const cfg = readConfig(p)
   const schema = loadSchema(p)
-  const models = activeModels(schema, cfg.exclude)
+  const models = activeModels(schema)
   const byName = new Map(models.map((m) => [m.name, m]))
 
   let targets = models
@@ -47,7 +46,7 @@ export async function exportCommand(flags: { tables: string | null } = { tables:
     const names = [...new Set(flags.tables!.split(',').map((s) => s.trim()).filter(Boolean))]
     if (names.length === 0) throw new Error('Partial export requires at least one model name')
     for (const n of names) {
-      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist or is excluded`)
+      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist`)
     }
     if (!existsSync(p.baseline)) {
       throw new Error('No existing snapshot found. Run full `dbfreeze export` first')

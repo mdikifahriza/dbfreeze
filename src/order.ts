@@ -34,7 +34,7 @@ export function plan(models: Model[], all: Map<string, Model>): Plan {
       )
       if (back) {
         throw new Error(
-          `Implicit many-to-many relation ${m.name}.${f.name} is not supported (its data lives in a join table). Replace it with an explicit join model, or exclude the model.`,
+          `Implicit many-to-many relation ${m.name}.${f.name} is not supported (its data lives in a join table). Replace it with an explicit join model.`,
         )
       }
     }

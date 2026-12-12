@@ -316,14 +316,11 @@ export function keyWhere(m: Model, data: Record<string, unknown>): Record<string
   return { [k.name ?? k.fields.join('_')]: Object.fromEntries(k.fields.map((f) => [f, data[f]])) }
 }
 
-export function activeModels(schema: Schema, exclude: string[]): Model[] {
-  for (const e of exclude) {
-    if (!schema.models.has(e)) throw new Error(`exclude: model "${e}" does not exist in schema.prisma`)
-  }
-  const out = [...schema.models.values()].filter((m) => !exclude.includes(m.name))
+export function activeModels(schema: Schema): Model[] {
+  const out = [...schema.models.values()]
   for (const m of out) {
     if (m.fields.some((f) => f.kind === 'unsupported')) {
-      throw new Error(`Model ${m.name} has an Unsupported(...) column; add it to exclude in config.json`)
+      throw new Error(`Model ${m.name} has an Unsupported(...) column, which dbfreeze cannot handle`)
     }
   }
   return out

@@ -1,16 +1,14 @@
-import { accessSync, constants, existsSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { readNdjson } from '../lib/ndjson'
 import { type Paths, paths } from '../paths'
 import {
   ADAPTERS,
-  type Config,
   canResolve,
   clientEntry,
   describeTarget,
   findPrismaConfig,
   openClient,
-  readConfig,
   readDatabaseUrl,
   structureStatus,
 } from '../runtime'
@@ -30,8 +28,7 @@ async function countNdjsonRows(file: string): Promise<number | null> {
   return count
 }
 
-async function printTableStats(p: Paths, models: Model[], exclude: string[], prisma: any | null): Promise<void> {
-  console.log(`Exclude  : ${exclude.length > 0 ? exclude.join(', ') : '(none)'}`)
+async function printTableStats(p: Paths, models: Model[], prisma: any | null): Promise<void> {
   console.log(`Tables   : ${models.length}`)
   for (const m of models) {
     let localStr: string
@@ -62,18 +59,17 @@ export async function infoCommand(flags: { tables: string | null }): Promise<voi
   if (flags.tables !== null) {
     const names = [...new Set(flags.tables.split(',').map((s) => s.trim()).filter(Boolean))]
     if (names.length === 0) throw new Error('Table filter requires at least one model name')
-    const cfg = readConfig(p)
     const schema = loadSchema(p)
-    const models = activeModels(schema, cfg.exclude)
+    const models = activeModels(schema)
     const byName = new Map(models.map((m) => [m.name, m]))
     for (const n of names) {
-      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist or is excluded`)
+      if (!byName.has(n)) throw new Error(`Model "${n}" does not exist`)
     }
     const url = await readDatabaseUrl(p)
     console.log(`Target: ${describeTarget(url)}`)
     const { prisma } = await openClient(p, schema, url)
     try {
-      await printTableStats(p, names.map((n) => byName.get(n)!), cfg.exclude, prisma)
+      await printTableStats(p, names.map((n) => byName.get(n)!), prisma)
     } finally {
       await prisma.$disconnect()
     }
@@ -82,7 +78,6 @@ export async function infoCommand(flags: { tables: string | null }): Promise<voi
 
   const checks: Check[] = []
   let schema: Schema | null = null
-  let cfg: Config | null = null
   let url: string | null = null
   let clientOk = false
   let adapterOk = false
@@ -143,22 +138,10 @@ export async function infoCommand(flags: { tables: string | null }): Promise<voi
     checks.push({ label: 'adapter', ok: false, detail: 'skipped (schema.prisma unreadable)' })
   }
 
-  try {
-    cfg = readConfig(p)
-    accessSync(p.home, constants.W_OK)
-    checks.push({ label: 'dbfreeze config', ok: true, detail: 'config.json valid, prisma/dbfreeze/ writable' })
-  } catch (err) {
-    checks.push({
-      label: 'dbfreeze config',
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-    })
-  }
-
   let models: Model[] = []
   if (schema) {
     try {
-      models = activeModels(schema, cfg?.exclude ?? [])
+      models = activeModels(schema)
     } catch (err) {
       checks.push({ label: 'models', ok: false, detail: err instanceof Error ? err.message : String(err) })
     }
@@ -194,7 +177,7 @@ export async function infoCommand(flags: { tables: string | null }): Promise<voi
 
     if (schema && models.length > 0) {
       console.log('')
-      await printTableStats(p, models, cfg?.exclude ?? [], prisma)
+      await printTableStats(p, models, prisma)
     }
 
     const commits = readCommits(p)

@@ -21,19 +21,6 @@ const CONFIG_FILES = [
   'prisma.config.cjs',
 ]
 
-export interface Config {
-  exclude: string[]
-}
-
-export function readConfig(p: Paths): Config {
-  if (!existsSync(p.config)) throw new Error('prisma/dbfreeze/config.json does not exist. Run `dbfreeze init`')
-  const c = JSON.parse(readFileSync(p.config, 'utf8'))
-  if (!Array.isArray(c.exclude) || c.exclude.some((x: unknown) => typeof x !== 'string')) {
-    throw new Error('config.json: "exclude" must be an array of model names')
-  }
-  return { exclude: c.exclude }
-}
-
 function requireFromProject(p: Paths): NodeRequire {
   return createRequire(join(p.cwd, 'package.json'))
 }

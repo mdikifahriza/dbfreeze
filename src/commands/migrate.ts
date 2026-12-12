@@ -1,11 +1,9 @@
-import { appendFileSync, copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readNdjson } from '../lib/ndjson'
 import { paths } from '../paths'
-import { readConfig, runPrisma } from '../runtime'
 import { type Field, type Model, type Schema, parseSchema, scalarFields } from '../schema'
 
-const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 const BATCH = 5000
 
 const same = (v: unknown) => v
@@ -80,10 +78,9 @@ function fillAdded(model: string, f: Field, index: number): unknown {
   )
 }
 
-function stepsFor(oldModels: Map<string, Model>, newModels: Map<string, Model>, exclude: Set<string>): Step[] {
+function stepsFor(oldModels: Map<string, Model>, newModels: Map<string, Model>): Step[] {
   const steps: Step[] = []
   for (const [name, nm] of newModels) {
-    if (exclude.has(name)) continue
     const om = oldModels.get(name)
     if (!om) {
       steps.push({ kind: 'create', name, added: [], removed: [], changed: [] })
@@ -106,7 +103,7 @@ function stepsFor(oldModels: Map<string, Model>, newModels: Map<string, Model>, 
     if (step.added.length + step.removed.length + step.changed.length > 0) steps.push(step)
   }
   for (const name of oldModels.keys()) {
-    if (!newModels.has(name) && !exclude.has(name)) steps.push({ kind: 'drop', name, added: [], removed: [], changed: [] })
+    if (!newModels.has(name)) steps.push({ kind: 'drop', name, added: [], removed: [], changed: [] })
   }
   return steps
 }
@@ -163,15 +160,13 @@ async function transform(file: string, step: Step, write: boolean): Promise<void
   }
 }
 
-export async function migrateCommand(name: string | undefined): Promise<void> {
+export async function migrateCommand(): Promise<void> {
   const p = paths()
-  if (!name || !NAME.test(name)) throw new Error('Use `dbfreeze migrate <name>` (letters, numbers, underscores, hyphens)')
   if (!existsSync(p.baseline)) throw new Error('No data yet. Run `dbfreeze export` first')
 
-  const exclude = new Set(readConfig(p).exclude)
   const oldSchema = parseSchema(readFileSync(p.baseline, 'utf8'))
   const newSchema = parseSchema(readFileSync(p.schema, 'utf8'))
-  const steps = stepsFor(oldSchema.models, newSchema.models, exclude)
+  const steps = stepsFor(oldSchema.models, newSchema.models)
   const file = (n: string) => join(p.data, `${n}.ndjson`)
 
   const shrunkenEnums = new Set<string>()
@@ -189,7 +184,7 @@ export async function migrateCommand(name: string | undefined): Promise<void> {
   for (const s of steps) if (s.kind === 'alter') await transform(file(s.name), s, false)
   if (shrunkenEnums.size > 0) {
     for (const m of newSchema.models.values()) {
-      if (!exclude.has(m.name)) await checkRemovedEnumValues(m, file(m.name), newSchema, shrunkenEnums)
+      await checkRemovedEnumValues(m, file(m.name), newSchema, shrunkenEnums)
     }
   }
 
@@ -204,11 +199,6 @@ export async function migrateCommand(name: string | undefined): Promise<void> {
   if (destructive.length > 0) {
     console.warn(`Warning: migration will remove snapshot data (${destructive.join('; ')}). Run \`dbfreeze commit\` first if you need a backup.`)
   }
-
-  const before = existsSync(p.migrations) ? readdirSync(p.migrations) : []
-  const r = runPrisma(p, ['migrate', 'dev', '--create-only', '--name', name])
-  if (r.status !== 0) throw new Error('prisma migrate dev failed or was rejected. ndjson files were not modified')
-  const created = (existsSync(p.migrations) ? readdirSync(p.migrations) : []).filter((x) => !before.includes(x))
 
   for (const s of steps) {
     if (s.kind === 'create') {
@@ -229,6 +219,5 @@ export async function migrateCommand(name: string | undefined): Promise<void> {
   }
   copyFileSync(p.schema, p.baseline)
 
-  console.log(created.length > 0 ? `Migration created: ${created.join(', ')}` : 'No schema changes')
-  console.log('Remote database is not touched. Run `dbfreeze commit <name>`, then `dbfreeze push`.')
+  console.log(steps.length > 0 ? 'ndjson adjusted to schema.prisma' : 'No column changes')
 }

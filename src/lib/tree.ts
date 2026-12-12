@@ -20,16 +20,6 @@ export function sameFile(a: string, b: string): boolean {
   return readFileSync(a).equals(readFileSync(b))
 }
 
-export function sameTree(a: string, b: string): boolean {
-  const ea = existsSync(a)
-  const eb = existsSync(b)
-  if (!ea || !eb) return ea === eb
-  const fa = walk(a, a, []).sort()
-  const fb = walk(b, b, []).sort()
-  if (fa.length !== fb.length || fa.some((x, i) => x !== fb[i])) return false
-  return fa.every((f) => readFileSync(join(a, f)).equals(readFileSync(join(b, f))))
-}
-
 function normalizeDataPath(rel: string): string {
   return rel.endsWith('.ndjson.gz') ? rel.slice(0, -'.gz'.length) : rel
 }
@@ -48,8 +38,9 @@ export async function sameDataTree(a: string, b: string): Promise<boolean> {
   const ea = existsSync(a)
   const eb = existsSync(b)
   if (!ea || !eb) return ea === eb
-  const mapA = new Map(walk(a, a, []).map((f) => [normalizeDataPath(f), join(a, f)]))
-  const mapB = new Map(walk(b, b, []).map((f) => [normalizeDataPath(f), join(b, f)]))
+  const rows = (dir: string) => walk(dir, dir, []).filter((f) => f !== '_schema.prisma')
+  const mapA = new Map(rows(a).map((f) => [normalizeDataPath(f), join(a, f)]))
+  const mapB = new Map(rows(b).map((f) => [normalizeDataPath(f), join(b, f)]))
   if (mapA.size !== mapB.size) return false
   for (const [k, pa] of mapA) {
     const pb = mapB.get(k)

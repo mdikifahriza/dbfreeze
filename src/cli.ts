@@ -7,15 +7,14 @@ import { initCommand } from './commands/init'
 import { migrateCommand } from './commands/migrate'
 import { purgeCommand } from './commands/purge'
 import { pushCommand } from './commands/push'
-import { resetCommand } from './commands/reset'
 import { seedCommand } from './commands/seed'
 
 const VERSION: string = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 
 const INTRO = `dbfreeze v${VERSION} — database snapshot CLI for Prisma 7.10.1
 
-  Export your database to NDJSON, save it as commits (data + schema + migrations),
-  diff between commits, then push the structure and seed the data to a remote database.
+  Export your database to NDJSON, save it as commits (data + schema),
+  then push the structure and seed the data.
 
   Run "dbfreeze help" to read the full command documentation.
 
@@ -25,31 +24,35 @@ const INTRO = `dbfreeze v${VERSION} — database snapshot CLI for Prisma 7.10.1
 
 const HELP = `dbfreeze v${VERSION} — database snapshots for Prisma 7.10.1
 
-  dbfreeze init [-y|--yes]              create config, install adapter, update .gitignore
+  dbfreeze init [-y|--yes]              install adapter, update .gitignore
   dbfreeze info [tables...]             check setup, DB connection, and table row counts
-  dbfreeze export [tables...]           write all or selected tables to ndjson
-  dbfreeze commit <name>                save data + schema + migrations to history
+  dbfreeze export [--tables A B]        write all or selected tables to ndjson
+  dbfreeze migrate                      adjust ndjson to schema.prisma (no database)
+  dbfreeze commit <name>                check columns, then save schema + ndjson
   dbfreeze log                          list commits
-  dbfreeze rm <name...> [-y|--yes]      remove specific commit(s) from history
-  dbfreeze rm -b <name> [-y|--yes]      remove all commits before <name>
-  dbfreeze rm -o [-y|--yes]             remove all commits except the latest
+  dbfreeze rm                           remove all commits except the latest
+  dbfreeze rm <name>                    remove all commits before <name>
   dbfreeze diff [a] [b]                 [--schema] [--data] [--stat] [--tables a b] [--limit N]
   dbfreeze checkout <name> [--force]    restore local files to a commit (database is not touched)
-  dbfreeze migrate <name>               prisma migrate dev --create-only + adjust ndjson
-  dbfreeze push [--reset -y|--yes]      sync database STRUCTURE (migrate deploy / migrate reset)
-  dbfreeze seed [tables...] --yes       empty tables, then load DATA from ndjson
-  dbfreeze seed [tables...] --check     validate ndjson and print insert order (no DB)
-  dbfreeze seed [tables...] --dry-run   run seed in a DB transaction, then roll back
-  dbfreeze reset [-y|--yes]             empty data/ and restore config.json to defaults (library stays)
-  dbfreeze purge [-y|--yes]             remove prisma/dbfreeze/ and its .gitignore line (y/n confirmation)
+  dbfreeze push                         DROP everything, rebuild structure from schema.prisma
+  dbfreeze seed [--tables A B]          check, truncate, insert from ndjson
+  dbfreeze seed -c                      check tables and columns only (no database)
+  dbfreeze purge                        remove prisma/dbfreeze/ including history (no prompt)
   dbfreeze version [-v|--version]       show dbfreeze version
 
   Note: This project is for personal use. The developer (mdikifahriza) is not responsible for any losses arising from the use of dbfreeze.
 `
 
-const BOOLEAN = new Set(['yes', 'reset', 'force', 'stat', 'schema', 'data', 'help', 'older', 'version', 'check', 'dry-run'])
+const BOOLEAN = new Set(['yes', 'force', 'stat', 'schema', 'data', 'help', 'version', 'check'])
 const MULTI = new Set(['tables'])
-const SHORT: Record<string, string> = { y: 'yes', h: 'help', b: 'before', o: 'older', v: 'version' }
+const SHORT: Record<string, string> = { y: 'yes', h: 'help', c: 'check', v: 'version' }
+const ALLOWED: Record<string, string[]> = {
+  init: ['yes'],
+  export: ['tables'],
+  seed: ['tables', 'check'],
+  diff: ['schema', 'data', 'stat', 'tables', 'limit'],
+  checkout: ['force'],
+}
 
 function isFlag(a: string): boolean {
   return a === '--' || a.startsWith('--') || (a.startsWith('-') && a.length === 2)
@@ -118,23 +121,26 @@ async function main(): Promise<void> {
   const str = (k: string) => (typeof flags[k] === 'string' ? (flags[k] as string) : null)
   const bool = (k: string) => flags[k] === true
 
+  for (const k of Object.keys(flags)) {
+    if (!(ALLOWED[cmd] ?? []).includes(k)) throw new Error(`Unknown flag for ${cmd}: --${k}`)
+  }
+
   switch (cmd) {
     case 'init':
       noArgs(cmd, args)
       return initCommand({ yes: bool('yes') })
     case 'info':
-      if (str('tables') !== null) throw new Error('Unknown flag for info: --tables (pass table names directly: dbfreeze info User Post)')
       return infoCommand({ tables: tableArg(args) })
     case 'export':
-      if (str('tables') !== null) throw new Error('Unknown flag for export: --tables (pass table names directly: dbfreeze export User Post)')
-      return exportCommand({ tables: tableArg(args) })
+      noArgs(cmd, args)
+      return exportCommand({ tables: str('tables') })
     case 'commit':
       return commitCommand(args.length > 0 ? args.join(' ') : undefined)
     case 'log':
       noArgs(cmd, args)
       return logCommand()
     case 'rm':
-      return rmCommand(args, { before: str('before'), older: bool('older'), yes: bool('yes') })
+      return rmCommand(args.length > 0 ? args.join(' ') : undefined)
     case 'diff': {
       if (args.length > 2) throw new Error(`Unexpected argument(s) for diff: ${args.slice(2).join(' ')}`)
       const limit = str('limit') === null ? 20 : Number(str('limit'))
@@ -144,19 +150,16 @@ async function main(): Promise<void> {
     case 'checkout':
       return checkoutCommand(args.length > 0 ? args.join(' ') : undefined, { force: bool('force') })
     case 'migrate':
-      return migrateCommand(args.length > 0 ? args.join('_') : undefined)
+      return migrateCommand()
     case 'push':
       noArgs(cmd, args)
-      return pushCommand({ reset: bool('reset'), yes: bool('yes') })
+      return pushCommand()
     case 'seed':
-      if (str('tables') !== null) throw new Error('Unknown flag for seed: --tables (pass table names directly: dbfreeze seed User Post --yes)')
-      return seedCommand({ yes: bool('yes'), tables: tableArg(args), check: bool('check'), dryRun: bool('dry-run') })
-    case 'reset':
       noArgs(cmd, args)
-      return resetCommand({ yes: bool('yes') })
+      return seedCommand({ tables: str('tables'), check: bool('check') })
     case 'purge':
       noArgs(cmd, args)
-      return purgeCommand({ yes: bool('yes') })
+      return purgeCommand()
     default:
       throw new Error(`Unknown command: ${cmd}\n\n${HELP}`)
   }

@@ -43,12 +43,6 @@ export async function initCommand(flags: { yes: boolean }): Promise<void> {
   }
 
   mkdirSync(p.home, { recursive: true })
-  if (existsSync(p.config)) {
-    console.log('config.json already exists, left unchanged')
-  } else {
-    writeFileSync(p.config, JSON.stringify({ exclude: [] }, null, 2) + '\n')
-    console.log('Created: prisma/dbfreeze/config.json')
-  }
 
   const gi = join(p.cwd, '.gitignore')
   if (existsSync(gi)) {
